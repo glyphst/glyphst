@@ -18,5 +18,5 @@ ratex-parser.workspace = true
 ratex-render.workspace = true
 ratex-types.workspace = true
 # Diagrams rasterised with fonts we choose (the version egui_extras uses).
-resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts"] }
 tracing.workspace = true

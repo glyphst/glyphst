@@ -1,0 +1,19 @@
+[package]
+name = "glyphst-store"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+glyphst-core = { path = "../core" }
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true

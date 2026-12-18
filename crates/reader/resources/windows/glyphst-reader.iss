@@ -6,9 +6,9 @@
 ;        glyphst-reader.iss
 ;
 ; It installs for the current user, with no administrator prompt, into
-; %LOCALAPPDATA%\Programs\Glyphst Reader: a Start menu entry, glyphst://
-; links, and as tasks a desktop shortcut and Open With for PDF and EPUB
-; (never made the default; Windows asks).
+; %LOCALAPPDATA%\Programs\Glyphst Reader: a Start menu entry, and as tasks a
+; desktop shortcut and Open With for PDF and EPUB (never made the default;
+; Windows asks).
 
 #ifndef Version
   #error Pass -DVersion
@@ -88,12 +88,6 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 [Registry]
 ; `glyphst-reader` from Run (Win+R).
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExe}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe}"; Flags: uninsdeletekey
-
-; glyphst:// citations from other apps.
-Root: HKA; Subkey: "Software\Classes\glyphst"; ValueType: string; ValueName: ""; ValueData: "URL:Glyphst link"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\glyphst"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\glyphst\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"",0"
-Root: HKA; Subkey: "Software\Classes\glyphst\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
 
 ; Open With for PDF and EPUB: a ProgID for each, listed under the
 ; extension, and the Reader among the Default apps.

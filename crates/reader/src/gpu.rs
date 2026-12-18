@@ -8,7 +8,7 @@
 //! 1. [`BackdropCallback`]: a background effect fills the whole stage, the
 //!    window below the top bar, so it runs on behind floating panels.
 //! 2. A [`ViewCallback`] per pane: `prepare` draws paper and resident pages
-//!    with `pdf-gpu` into the tab's own multisampled [`OffscreenTarget`]
+//!    with `pdf-gpu` into the tab's own single-sampled [`OffscreenTarget`]
 //!    (egui's own pass has no MSAA or stencil), then a content effect
 //!    composites the page image over the backdrop: the plain "present"
 //!    effect, or a transition from a snapshot of the previous view (another
@@ -1019,6 +1019,8 @@ pub struct ViewCallback {
     pub pointer: Option<[f32; 2]>,
     /// Pages revealing their translation over the drawing they replace.
     pub reveals: Vec<PageReveal>,
+    /// Minimum stroke width floor in device pixels (`0.0` = off).
+    pub min_stroke_width_px: f32,
 }
 
 impl ViewCallback {
@@ -1306,7 +1308,12 @@ impl CallbackTrait for ViewCallback {
                     None => parts.get(&key).map_or(&[], Vec::as_slice),
                 };
                 for page in drawn {
-                    let page_stats = renderer.draw(queue, page, &draw.camera, &mut pass);
+                    let options = DrawOptions {
+                        min_stroke_width_px: self.min_stroke_width_px,
+                        ..DrawOptions::default()
+                    };
+                    let page_stats =
+                        renderer.draw_with(queue, page, &draw.camera, options, &mut pass);
                     stats.draw_calls += page_stats.draw_calls;
                     stats.triangles += page_stats.triangles;
                     stats.segments += page_stats.segments;
@@ -1335,6 +1342,7 @@ impl CallbackTrait for ViewCallback {
                 {
                     let options = DrawOptions {
                         stencil: STENCIL_REVEAL_BIT,
+                        min_stroke_width_px: self.min_stroke_width_px,
                         ..DrawOptions::default()
                     };
                     add(renderer.draw_with(queue, base, &draw.camera, options, &mut pass));
@@ -1346,6 +1354,7 @@ impl CallbackTrait for ViewCallback {
                             opacity: *opacity,
                             stencil: STENCIL_REVEAL_BIT,
                             slot,
+                            min_stroke_width_px: self.min_stroke_width_px,
                         };
                         add(renderer.draw_with(
                             queue,
@@ -1385,6 +1394,7 @@ impl CallbackTrait for ViewCallback {
                         clip: Some(*area),
                         opacity,
                         slot,
+                        min_stroke_width_px: self.min_stroke_width_px,
                         ..DrawOptions::default()
                     };
                     let page_stats =

@@ -225,8 +225,8 @@ fn accent_css(theme: &MermaidTheme) -> String {
 fn chart_color_css(theme: &MermaidTheme) -> String {
     // Each block is around 230 bytes, add some headroom
     let mut css = String::with_capacity(8 * 250);
-    for i in 0..8 {
-        let color = crate::css_color(theme.git_branch_colors[i]);
+    for (i, &branch) in theme.git_branch_colors.iter().enumerate() {
+        let color = crate::css_color(branch);
         let class = format!(".zed-chart-{i}");
         write!(
             css,

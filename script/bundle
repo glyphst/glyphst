@@ -125,7 +125,7 @@ package_linux() {
     local root="$work/$name"
     install -Dm755 "$built" "$root/bin/glyphst-reader"
     install -Dm644 -t "$root/share/applications" \
-        crates/reader/glyphst-reader.desktop crates/reader/glyphst-reader-url.desktop
+        crates/reader/glyphst-reader.desktop
     mkdir -p "$root/share/icons"
     cp -R "$resources/app-icon/hicolor" "$root/share/icons/"
     install -Dm644 -t "$root/share/doc/glyphst-reader" README.md LICENSE

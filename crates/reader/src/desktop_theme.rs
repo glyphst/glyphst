@@ -107,7 +107,7 @@ impl Portal {
             ));
             let Ok(reply) = reply else { continue };
             reached = true;
-            let Ok((value,)) = reply.body().deserialize::<(zbus::zvariant::OwnedValue,)>() else {
+            let Ok((value,)) = reply.body().deserialize::<(zbus::OwnedVariant,)>() else {
                 continue;
             };
             if let Some(answer) = parse(&value) {
@@ -131,13 +131,13 @@ impl Portal {
 /// A portal answer: `Some(choice)` when it is a colour scheme, the choice
 /// `None` for "no preference"; `None` when it is something else.
 #[cfg(target_os = "linux")]
-fn parse(value: &zbus::zvariant::Value<'_>) -> Option<Option<bool>> {
-    use zbus::zvariant::Value;
+fn parse(value: &zbus::Variant<'_>) -> Option<Option<bool>> {
+    use zbus::Variant;
     match value {
         // Older portals wrap the answer in a second variant.
-        Value::Value(inner) => parse(inner),
-        Value::U32(scheme) => Some(scheme_number(*scheme)),
-        Value::Str(scheme) => Some(scheme_name(scheme.as_str())),
+        Variant::Variant(inner) => parse(inner),
+        Variant::U32(scheme) => Some(scheme_number(*scheme)),
+        Variant::Str(scheme) => Some(scheme_name(scheme.as_str())),
         _ => None,
     }
 }
@@ -181,14 +181,14 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn wrapped_and_unexpected_values_parse() {
-        use zbus::zvariant::Value;
-        assert_eq!(parse(&Value::U32(1)), Some(Some(true)));
+        use zbus::Variant;
+        assert_eq!(parse(&Variant::U32(1)), Some(Some(true)));
         assert_eq!(
-            parse(&Value::Value(Box::new(Value::U32(2)))),
+            parse(&Variant::Variant(Box::new(Variant::U32(2)))),
             Some(Some(false))
         );
-        assert_eq!(parse(&Value::from("default")), Some(None));
-        assert_eq!(parse(&Value::Bool(true)), None);
+        assert_eq!(parse(&Variant::from("default")), Some(None));
+        assert_eq!(parse(&Variant::Bool(true)), None);
     }
 
     #[test]

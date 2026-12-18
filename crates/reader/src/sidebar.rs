@@ -7,9 +7,9 @@ use std::{
     time::Instant,
 };
 
-use glyphst_library::HighlightColor;
 use glyphst_pdf_translation_service::{ExportLayout, PageFailureCode};
 use glyphst_settings::TranslationProvider;
+use glyphst_store::HighlightColor;
 use glyphst_ui::{
     Tip,
     button::Button,
@@ -36,8 +36,6 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SidebarTab {
-    /// The document's library card (drawn by the app, not here).
-    Item,
     #[default]
     Outline,
     Pages,
@@ -50,8 +48,7 @@ pub enum SidebarTab {
 }
 
 impl SidebarTab {
-    pub const ALL: [Self; 8] = [
-        Self::Item,
+    pub const ALL: [Self; 7] = [
         Self::Outline,
         Self::Pages,
         Self::Bookmarks,
@@ -63,7 +60,6 @@ impl SidebarTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Item => "Item",
             Self::Outline => "Outline",
             Self::Pages => "Pages",
             Self::Bookmarks => "Bookmarks",
@@ -76,7 +72,6 @@ impl SidebarTab {
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Item => "library-big",
             Self::Outline => "list",
             Self::Pages => "layout-grid",
             Self::Bookmarks => "bookmark",
@@ -180,7 +175,7 @@ pub struct SidebarInfo<'a> {
 /// own, and the local models installed.
 pub struct OcrRow {
     pub settings: glyphst_settings::OcrSettings,
-    pub document: Option<glyphst_library::DocumentOcr>,
+    pub document: Option<glyphst_store::DocumentOcr>,
     pub installed: Vec<&'static str>,
 }
 
@@ -397,7 +392,7 @@ pub fn show(
             find::search_panel(&mut tab.find, ui, now);
         }
         SidebarTab::Translation => translation_panel(ui, tab, info, &mut actions),
-        SidebarTab::Effects | SidebarTab::Item => {}
+        SidebarTab::Effects => {}
     }
     actions
 }
@@ -1002,7 +997,12 @@ fn kept_translation(
     );
     let mut parts = vec![language_label(kept.target_language.as_str()).to_owned()];
     parts.extend(kept.provider.clone());
-    parts.extend(kept.modified.map(crate::library_sync::ago));
+    parts.extend(
+        kept.modified
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| when(since.as_secs()))
+            .filter(|text| !text.is_empty()),
+    );
     let note = if kept.matches {
         format!(
             "→ {}. Showing it asks the engine nothing.",
@@ -1682,7 +1682,7 @@ pub fn count(tab: &DocumentTab, which: SidebarTab) -> Option<usize> {
         SidebarTab::Bookmarks => Some(tab.annotations.bookmarks.len()),
         SidebarTab::Notes => Some(tab.annotations.items.len()),
         SidebarTab::Search => (!tab.find.query.is_empty()).then_some(tab.find.matches.len()),
-        SidebarTab::Translation | SidebarTab::Effects | SidebarTab::Item => None,
+        SidebarTab::Translation | SidebarTab::Effects => None,
     }
 }
 
@@ -2499,7 +2499,7 @@ fn bookmarks(
     actions: &mut Vec<SidebarAction>,
 ) {
     let tokens = Tokens::get(ui.ctx());
-    let title = |bookmark: &glyphst_library::Bookmark| {
+    let title = |bookmark: &glyphst_store::Bookmark| {
         bookmark
             .title
             .clone()

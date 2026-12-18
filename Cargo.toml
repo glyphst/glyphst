@@ -4,11 +4,8 @@ members = [
     "crates/ai",
     "crates/core",
     "crates/effects",
-    "crates/embed",
-    "crates/library",
     "crates/markdown",
     "crates/mermaid-render",
-    "crates/metadata",
     "crates/models",
     "crates/ocr",
     "crates/pdf",
@@ -16,13 +13,10 @@ members = [
     "crates/pdf-translation",
     "crates/pdf-translation-service",
     "crates/reader",
-    "crates/search",
     "crates/settings",
-    "crates/sync",
+    "crates/store",
     "crates/translation",
     "crates/ui",
-    "crates/vault",
-    "crates/zotero-import",
 ]
 resolver = "3"
 
@@ -43,17 +37,15 @@ base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 bytemuck = { version = "1", features = ["derive"] }
 dirs = "7"
-eframe = { version = "0.37", default-features = false }
-egui = "0.37"
+eframe = { version = "0.38.1", default-features = false }
+egui = "0.38.1"
 # Markdown in the egui Reader's assistant (glyphst-markdown); MIT.
 pulldown-cmark = { version = "0.13", default-features = false }
 # SVG icons in the egui Reader (resvg); MIT OR Apache-2.0.
-egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+egui_extras = { version = "0.38.1", default-features = false, features = ["svg"] }
 futures = "0.3"
 gilrs = "0.11"
 httpdate = "1"
-# Search vectors stored as float16 (already in the tree); MIT OR Apache-2.0.
-half = "2"
 image = "0.25"
 i18n-embed = { version = "0.16", features = ["desktop-requester", "fluent-system"] }
 i18n-embed-fl = "0.10"
@@ -67,27 +59,21 @@ material-colors = { version = "0.5", features = ["quantize"] }
 # embed theirs. No OCR (tesseract), JavaScript, XPS, CBZ, image documents or
 # DOCX output, which the Reader never uses.
 mupdf = { version = "0.8", default-features = false, features = ["base14-fonts", "brotli", "epub", "html", "svg", "system-fonts"] }
-redb = "4"
+redb = "5"
 # Pattern search in documents (already in the tree); MIT OR Apache-2.0.
 regex = "1"
-# arXiv's Atom answers in metadata lookups (already in the tree); MIT OR Apache-2.0.
-roxmltree = "0.21"
-# Reading a copy of Zotero's database for import, SQLite built in; MIT.
-rusqlite = { version = "0.32", features = ["bundled"] }
-# Folding titles for duplicate detection (already in the tree); MIT OR Apache-2.0.
-unicode-normalization = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "blocking", "multipart", "query", "form"] }
-pollster = "0.4"
+pollster = "1"
 # The Secret Service keyring (async-io), reading the items GPUI wrote.
-oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
 rand = "0.10"
 # LaTeX formulas in assistant Markdown, KaTeX-compatible, with the KaTeX
 # fonts embedded; MIT.
-ratex-layout = "0.1.15"
-ratex-parser = "0.1.15"
-ratex-render = { version = "0.1.15", features = ["embed-fonts"] }
-ratex-types = "0.1.15"
-rfd = "0.17"
+ratex-layout = "0.1.16"
+ratex-parser = "0.1.16"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-types = "0.1.16"
+rfd = "0.18"
 rust-embed = { version = "8", features = ["include-exclude"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -102,11 +88,12 @@ typst-kit = { version = "=0.15.1", default-features = false, features = [
 ] }
 typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
+unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 url = "2"
 wgpu = "30"
 uuid = { version = "1", features = ["v4"] }
-zeroize = "1.8"
+zeroize = "1.9"
 
 # Hashing a resumed download of a 2 GB model takes minutes unoptimised.
 [profile.dev.package.sha2]
@@ -137,7 +124,6 @@ glyphst-ocr = { opt-level = 3 }
 glyphst-pdf = { opt-level = 3 }
 glyphst-pdf-gpu = { opt-level = 3 }
 glyphst-reader = { opt-level = 3 }
-glyphst-search = { opt-level = 3 }
 glyphst-ui = { opt-level = 3 }
 
 # mupdf and mupdf-sys from upstream main: its Windows ARM64 and static-CRT
@@ -145,5 +131,5 @@ glyphst-ui = { opt-level = 3 }
 # messense/mupdf-rs#277) are not in a release yet, and mupdf 0.8.0 does not
 # build against main's mupdf-sys. Drop both once a release has them.
 [patch.crates-io]
-mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "d03a17106e0164fe84c6e7fbe415cda20297825f" }
-mupdf-sys = { git = "https://github.com/messense/mupdf-rs", rev = "d03a17106e0164fe84c6e7fbe415cda20297825f" }
+mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd" }
+mupdf-sys = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd" }

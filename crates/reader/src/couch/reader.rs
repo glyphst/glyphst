@@ -433,7 +433,7 @@ pub fn menu(
     let cursor = cursor.min(rows.len() - 1);
     let mut y = top + 10.0;
     for (index, &item) in rows.iter().enumerate() {
-        if item == MenuItem::Library || (!reading && item == MenuItem::Exit) {
+        if item == MenuItem::Home || (!reading && item == MenuItem::Exit) {
             painter.hline(sheet.x_range(), y + 0.5, t.hairline());
             y += 1.0;
         }
@@ -462,7 +462,7 @@ pub fn menu(
             MenuItem::Theme => Some(view.theme.to_string()),
             MenuItem::Fit => Some(if view.fit_page { "page" } else { "width" }.to_string()),
             MenuItem::Smooth => Some(if view.smooth { "on" } else { "off" }.to_string()),
-            MenuItem::Library | MenuItem::Exit => None,
+            MenuItem::Home | MenuItem::Exit => None,
         };
         if let Some(value) = value {
             let arrows = if on { t.accent_text } else { t.faint };

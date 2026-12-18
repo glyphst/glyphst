@@ -2,7 +2,7 @@
 //! replaces the floating dock and the progress line. Reading at the left
 //! (back and forward, the page, the section, a progress meter to scrub);
 //! the view at the right (find, zoom, fit, spread, rotation, translation,
-//! the assistant, present). On home it shows the library. Narrow windows
+//! the assistant, present). On home it shows recent files. Narrow windows
 //! drop the least used segments; they stay in the palette and on keys.
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
@@ -41,66 +41,16 @@ impl ReaderApp {
     }
 
     fn home_status(&mut self, ui: &mut egui::Ui) {
-        // The documents and their size on disk, read again when the count
-        // changes.
-        let mut paths: std::collections::HashSet<&std::path::Path> = self
-            .library
-            .history_entries()
-            .iter()
-            .map(|entry| entry.path.as_path())
-            .collect();
-        paths.extend(
-            self.library
-                .library_attachments()
-                .iter()
-                .map(|attachment| attachment.path.as_path()),
-        );
-        let count = paths.len();
-        if self.library_size.is_none_or(|(known, _)| known != count) {
-            let bytes = paths
-                .iter()
-                .filter_map(|path| std::fs::metadata(path).ok())
-                .map(|metadata| metadata.len())
-                .sum();
-            self.library_size = Some((count, bytes));
-        }
-        let bytes = self.library_size.map_or(0, |(_, bytes)| bytes);
+        let count = self.library.history_entries().len();
         let highlights = self.library.highlight_count();
-        // Frame 04g: an import under way, or the last one's tally.
-        let import = self.importer.progress().map(|progress| {
-            let mut text = if progress.finished {
-                format!("added {}", progress.added.len())
-            } else {
-                format!(
-                    "adding {} / {}",
-                    progress.processed,
-                    progress.total.max(progress.processed)
-                )
-            };
-            if !progress.duplicates.is_empty() {
-                text.push_str(&format!(" · {} duplicates", progress.duplicates.len()));
-            }
-            if !progress.failed.is_empty() {
-                text.push_str(&format!(" · {} failed", progress.failed.len()));
-            }
-            let tip = if progress.finished {
-                "dismiss"
-            } else {
-                "cancel the import (files added stay)"
-            };
-            (text, progress.finished, tip)
-        });
-        let mut segments = vec![
+        let segments = vec![
             Segment::label(
-                "library",
+                "recent",
                 Side::Left,
-                Some("library"),
-                format!("library · {count} docs"),
+                Some("clock"),
+                format!("{count} recent"),
             )
             .static_text(),
-            Segment::label("size", Side::Left, None, sidebar::format_size(bytes))
-                .static_text()
-                .priority(2),
             Segment::label(
                 "highlights",
                 Side::Left,
@@ -108,7 +58,7 @@ impl ReaderApp {
                 format!("{highlights} highlights"),
             )
             .static_text()
-            .priority(3),
+            .priority(2),
             Segment::label(
                 "version",
                 Side::Right,
@@ -121,102 +71,7 @@ impl ReaderApp {
                 .static_text()
                 .priority(1),
         ];
-        // The library's background work (metadata, the AI pass).
-        let (queued, failed) = job_counts(self.library.library_jobs());
-        if queued > 0 || self.library_jobs.running() > 0 || failed > 0 {
-            let mut text = if queued == 0 && self.library_jobs.running() == 0 {
-                String::new()
-            } else if self.library_jobs.is_paused() {
-                format!("paused · {queued} queued")
-            } else {
-                format!("processing · {queued} queued")
-            };
-            if failed > 0 {
-                if !text.is_empty() {
-                    text.push_str(" · ");
-                }
-                text.push_str(&format!("{failed} failed"));
-            }
-            segments.insert(
-                1,
-                Segment::label("jobs", Side::Left, Some("sparkles"), text)
-                    .accent(!self.library_jobs.is_paused())
-                    .static_text()
-                    .priority(1),
-            );
-        }
-        // Reading the library's text for search.
-        if let Some(search) = &self.library_search {
-            let status = search.status();
-            let waiting = status.waiting();
-            if waiting > 0 {
-                let text = if search.is_paused() {
-                    format!("text index paused · {waiting} to read")
-                } else {
-                    let cells = 8;
-                    let filled = (status.done * cells / status.docs.max(1)).min(cells);
-                    format!(
-                        "reading text {}{} {} / {}",
-                        "━".repeat(filled),
-                        "─".repeat(cells - filled),
-                        status.done,
-                        status.docs
-                    )
-                };
-                segments.insert(
-                    1,
-                    Segment::label("index", Side::Left, Some("file-search"), text)
-                        .tooltip(match crate::library_search::time_left(&status) {
-                            Some(left) => format!("reading the library's text · {left}"),
-                            None => "reading the library's text · settings › library".to_string(),
-                        })
-                        .priority(1),
-                );
-            }
-        }
-        // Search by meaning's download.
-        if let crate::meaning::MeaningCard::Downloading { done, total, .. }
-        | crate::meaning::MeaningCard::Retrying { done, total, .. } =
-            crate::meaning::card(&self.meaning.state())
-        {
-            segments.insert(
-                1,
-                Segment::label(
-                    "meaning",
-                    Side::Left,
-                    Some("download"),
-                    format!("◇ downloading {}", crate::meaning::megabytes(done, total)),
-                )
-                .accent(true)
-                .tooltip("search by meaning · settings › library"),
-            );
-        }
-        if let Some((text, finished, tip)) = import {
-            segments.insert(
-                1,
-                Segment::label("import", Side::Left, Some("download"), text)
-                    .accent(!finished)
-                    .tooltip(tip),
-            );
-        }
-        for (id, response) in status::bar(ui, segments) {
-            if id == "meaning" && response.clicked() {
-                self.settings_window
-                    .show_section(crate::settings_window::Section::Library);
-                self.settings_window.scroll_to = Some("search".to_string());
-            }
-            if id == "index" && response.clicked() {
-                self.settings_window
-                    .show_section(crate::settings_window::Section::Library);
-            }
-            if id == "import" && response.clicked() {
-                if self.importer.is_running() {
-                    self.importer.cancel();
-                } else {
-                    self.importer.dismiss();
-                }
-            }
-        }
+        status::bar(ui, segments);
     }
 
     fn document_status(&mut self, ui: &mut egui::Ui, active: usize) {
@@ -708,42 +563,5 @@ impl ReaderApp {
         if let Some(command) = requests.run {
             self.run_or_notify(command, &ctx);
         }
-    }
-}
-
-/// The library's jobs still to do (queued, running or waiting to retry)
-/// and the ones that failed for good.
-fn job_counts(jobs: &[glyphst_library::LibraryJob]) -> (usize, usize) {
-    let failed = jobs
-        .iter()
-        .filter(|job| matches!(job.state, glyphst_library::LibraryJobState::Failed { .. }))
-        .count();
-    (jobs.len() - failed, failed)
-}
-
-#[cfg(test)]
-mod job_count_tests {
-    use glyphst_library::{
-        DocumentId, LibraryJob, LibraryJobId, LibraryJobKind, LibraryJobOrigin, LibraryJobState,
-    };
-
-    #[test]
-    fn failed_jobs_are_not_counted_as_work_to_do() {
-        let job = |id, state| LibraryJob {
-            id: LibraryJobId(id),
-            item_id: DocumentId(id),
-            kind: LibraryJobKind::Enrich,
-            origin: LibraryJobOrigin::Import,
-            state,
-            attempts: 0,
-            force: false,
-            created: 0,
-        };
-        let jobs = [
-            job(1, LibraryJobState::Queued),
-            job(2, LibraryJobState::Running),
-            job(3, LibraryJobState::Failed { error: "no".into() }),
-        ];
-        assert_eq!(super::job_counts(&jobs), (2, 1));
     }
 }

@@ -361,7 +361,7 @@ impl Previews {
                                         for row in images.chunks(columns) {
                                             ui.horizontal(|ui| {
                                                 for image in row {
-                                                    let [w, h] = image.size();
+                                                    let [w, h] = image.resolution();
                                                     let size = vec2(cell, cell * h as f32 / w.max(1) as f32);
                                                     ui.add(
                                                         egui::Image::new(image)

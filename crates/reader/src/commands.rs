@@ -39,22 +39,6 @@ pub enum Command {
     KeyboardShortcuts,
     /// A new tab showing the launcher (frame 04b).
     NewTab,
-    /// The reading activity tab (frame 04c).
-    ReadingActivity,
-    /// The library tab (frame 04d).
-    Library,
-    /// The library's imports, AI pass and folder (frames 04g–04k, 06d).
-    LibraryImport,
-    LibraryAddByIdentifier,
-    LibraryEnrichAll,
-    LibraryHistory,
-    LibraryImportZotero,
-    LibraryMove,
-    LibraryPauseJobs,
-    /// The active document's note in the vault, in the system's editor.
-    LibraryOpenNote,
-    /// The sidebar's item card for the active document (frame 03b).
-    SidebarItem,
     /// The home tab.
     Home,
     /// Gamepad mode (frames 09c–j), on or off.
@@ -220,7 +204,7 @@ impl Needs {
 }
 
 impl Command {
-    pub const ALL: [Self; 100] = [
+    pub const ALL: [Self; 89] = [
         Self::Open,
         Self::OpenWithDialog,
         Self::CloseTab,
@@ -238,17 +222,6 @@ impl Command {
         Self::Settings,
         Self::KeyboardShortcuts,
         Self::NewTab,
-        Self::ReadingActivity,
-        Self::Library,
-        Self::LibraryImport,
-        Self::LibraryAddByIdentifier,
-        Self::LibraryEnrichAll,
-        Self::LibraryHistory,
-        Self::LibraryImportZotero,
-        Self::LibraryMove,
-        Self::LibraryPauseJobs,
-        Self::LibraryOpenNote,
-        Self::SidebarItem,
         Self::Home,
         Self::GamepadMode,
         Self::GamepadMenu,
@@ -343,17 +316,6 @@ impl Command {
             Self::Settings => "app.settings",
             Self::KeyboardShortcuts => "app.keyboard_shortcuts",
             Self::NewTab => "app.new_tab",
-            Self::ReadingActivity => "app.reading_activity",
-            Self::Library => "app.library",
-            Self::LibraryImport => "library.import",
-            Self::LibraryAddByIdentifier => "library.add_by_identifier",
-            Self::LibraryEnrichAll => "library.enrich_all",
-            Self::LibraryHistory => "library.history",
-            Self::LibraryImportZotero => "library.import_zotero",
-            Self::LibraryMove => "library.move",
-            Self::LibraryPauseJobs => "library.pause_jobs",
-            Self::LibraryOpenNote => "library.open_note",
-            Self::SidebarItem => "view.sidebar_item",
             Self::Home => "app.home",
             Self::GamepadMode => "app.gamepad_mode",
             Self::GamepadMenu => "app.gamepad_menu",
@@ -452,17 +414,6 @@ impl Command {
             Self::Settings => "Settings…",
             Self::KeyboardShortcuts => "Keyboard shortcuts",
             Self::NewTab => "New tab",
-            Self::ReadingActivity => "Reading activity",
-            Self::Library => "Library",
-            Self::LibraryImport => "Add documents to the library…",
-            Self::LibraryAddByIdentifier => "Add to the library by DOI, arXiv id or ISBN",
-            Self::LibraryEnrichAll => "Run the AI pass over the library",
-            Self::LibraryHistory => "Show the files opened from outside the library",
-            Self::LibraryImportZotero => "Import from Zotero",
-            Self::LibraryMove => "Move the library to another folder",
-            Self::LibraryPauseJobs => "Pause or resume the library's AI pass",
-            Self::LibraryOpenNote => "Open the document's note",
-            Self::SidebarItem => "Show the library item in the sidebar",
             Self::Home => "Home",
             Self::GamepadMode => "Gamepad mode",
             Self::GamepadMenu => "Gamepad mode's menu",
@@ -557,17 +508,6 @@ impl Command {
             Self::Settings => "settings",
             Self::KeyboardShortcuts => "keyboard",
             Self::NewTab => "plus",
-            Self::ReadingActivity => "activity",
-            Self::Library => "library",
-            Self::LibraryImport => "folder-open",
-            Self::LibraryAddByIdentifier => "file-plus",
-            Self::LibraryEnrichAll => "sparkles",
-            Self::LibraryHistory => "rotate-ccw-clock",
-            Self::LibraryImportZotero => "download",
-            Self::LibraryMove => "folder-open",
-            Self::LibraryPauseJobs => "pause",
-            Self::LibraryOpenNote => "file-text",
-            Self::SidebarItem => "library-big",
             Self::Home => "house",
             Self::GamepadMode | Self::GamepadMenu => "gamepad-2",
             Self::ToggleTransparency => "eye",
@@ -657,17 +597,6 @@ impl Command {
             | Self::Settings
             | Self::KeyboardShortcuts
             | Self::NewTab
-            | Self::ReadingActivity
-            | Self::Library
-            | Self::LibraryImport
-            | Self::LibraryAddByIdentifier
-            | Self::LibraryEnrichAll
-            | Self::LibraryHistory
-            | Self::LibraryImportZotero
-            | Self::LibraryMove
-            | Self::LibraryPauseJobs
-            | Self::LibraryOpenNote
-            | Self::SidebarItem
             | Self::Home
             | Self::GamepadMode
             | Self::GamepadMenu
@@ -823,17 +752,6 @@ impl Command {
             | Self::ThemeLight
             | Self::ThemeDark
             | Self::KeyboardShortcuts
-            | Self::ReadingActivity
-            | Self::Library
-            | Self::LibraryImport
-            | Self::LibraryAddByIdentifier
-            | Self::LibraryEnrichAll
-            | Self::LibraryHistory
-            | Self::LibraryImportZotero
-            | Self::LibraryMove
-            | Self::LibraryPauseJobs
-            | Self::LibraryOpenNote
-            | Self::SidebarItem
             | Self::Home
             | Self::ToggleTransparency
             | Self::KeysStandard
@@ -957,15 +875,6 @@ impl Command {
             | Self::Settings
             | Self::KeyboardShortcuts
             | Self::NewTab
-            | Self::ReadingActivity
-            | Self::Library
-            | Self::LibraryImport
-            | Self::LibraryAddByIdentifier
-            | Self::LibraryEnrichAll
-            | Self::LibraryHistory
-            | Self::LibraryImportZotero
-            | Self::LibraryMove
-            | Self::LibraryPauseJobs
             | Self::Back
             | Self::Forward
             | Self::Home
@@ -1039,7 +948,6 @@ pub const ICONS_IN_USE: &[&str] = &[
     "house",
     "folder-search",
     "folder",
-    "library",
     "monitor",
     "sun",
     "moon",
@@ -1071,7 +979,6 @@ pub const ICONS_IN_USE: &[&str] = &[
     "triangle-alert",
     "info",
     "gamepad-2",
-    "library",
     "pen-line",
     "highlighter",
     "sticky-note",

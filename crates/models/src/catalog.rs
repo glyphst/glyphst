@@ -11,21 +11,12 @@ use crate::Asset;
 pub enum Task {
     /// Reading scanned pages (OCR).
     TextRecognition,
-    /// Search by meaning: passages and queries as vectors.
-    Embedding,
-    /// Rereading the best matches against the query.
-    Rerank,
     /// Chinese, Japanese and Korean faces for translations into them.
     Fonts,
 }
 
 impl Task {
-    pub const ALL: [Self; 4] = [
-        Self::TextRecognition,
-        Self::Embedding,
-        Self::Rerank,
-        Self::Fonts,
-    ];
+    pub const ALL: [Self; 2] = [Self::TextRecognition, Self::Fonts];
 
     /// The folder its models (and their engine) live in.
     pub fn root(self) -> PathBuf {
@@ -35,7 +26,6 @@ impl Task {
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data.join("ocr")),
-            Self::Embedding | Self::Rerank => data.join("meaning-search"),
             Self::Fonts => glyphst_core::paths::fonts_download_dir(),
         }
     }
@@ -148,39 +138,6 @@ pub const CATALOG: &[ModelEntry] = &[
         default: false,
     },
     ModelEntry {
-        id: "embeddinggemma-2",
-        task: Task::Embedding,
-        name: "embeddinggemma 2",
-        note: "Multilingual, 256-dimension vectors.",
-        files: &[EMBEDDINGGEMMA],
-        license: License {
-            name: "Gemma Terms of Use",
-            url: "https://ai.google.dev/gemma/terms",
-        },
-        device_choice: false,
-        default: true,
-    },
-    ModelEntry {
-        id: "qwen3-embedding-0.6b",
-        task: Task::Embedding,
-        name: "qwen3-embedding 0.6b",
-        note: "Stronger on long passages and code; twice the download.",
-        files: &[QWEN3_EMBEDDING_SMALL],
-        license: APACHE,
-        device_choice: false,
-        default: false,
-    },
-    ModelEntry {
-        id: "qwen3-embedding-4b",
-        task: Task::Embedding,
-        name: "qwen3-embedding 4b",
-        note: "The best results; quick only with 8 GB of GPU memory.",
-        files: &[QWEN3_EMBEDDING_LARGE],
-        license: APACHE,
-        device_choice: false,
-        default: false,
-    },
-    ModelEntry {
         id: "cjk-fonts-sc",
         task: Task::Fonts,
         name: "chinese (simplified)",
@@ -217,26 +174,6 @@ pub const CATALOG: &[ModelEntry] = &[
         note: "Noto Sans CJK and Source Han Serif in Korean forms, for translations into Korean.",
         files: CJK_FONTS_KR,
         license: OFL,
-        device_choice: false,
-        default: false,
-    },
-    ModelEntry {
-        id: "bge-reranker-v2-m3",
-        task: Task::Rerank,
-        name: "bge-reranker v2 m3",
-        note: "Multilingual; rereads 30 passages in under half a second on an integrated GPU.",
-        files: &[BGE_RERANKER],
-        license: APACHE,
-        device_choice: false,
-        default: true,
-    },
-    ModelEntry {
-        id: "qwen3-reranker-0.6b",
-        task: Task::Rerank,
-        name: "qwen3-reranker 0.6b",
-        note: "An alternative reranker; slower, and no better on the labelled set.",
-        files: &[QWEN3_RERANKER],
-        license: APACHE,
         device_choice: false,
         default: false,
     },
@@ -738,50 +675,6 @@ pub const PADDLEOCR_VL: &[Asset] = &[
         133_270_468
     ),
 ];
-
-/// The text half of EmbeddingGemma 2 at 8 bits (never the F16 files: its
-/// activations overflow float16 into NaN).
-pub const EMBEDDINGGEMMA: Asset = Asset {
-    name: "embeddinggemma-2-Q8_0.gguf",
-    url: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/bfcd298762cc34d0357ece5ebdd31791a3a374d8/embeddinggemma-2-Q8_0.gguf",
-    sha256: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
-    size: 309_855_456,
-};
-
-pub const QWEN3_EMBEDDING_SMALL: Asset = Asset {
-    name: "Qwen3-Embedding-0.6B-Q8_0.gguf",
-    url: "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/370f27d7550e0def9b39c1f16d3fbaa13aa67728/Qwen3-Embedding-0.6B-Q8_0.gguf",
-    sha256: "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
-    size: 639_150_592,
-};
-
-/// At 4 bits (Q4_K_M): 2.5 GB instead of 4.3 for little loss.
-pub const QWEN3_EMBEDDING_LARGE: Asset = Asset {
-    name: "Qwen3-Embedding-4B-Q4_K_M.gguf",
-    url: "https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/f4602530db1d980e16da9d7d3a70294cf5c190be/Qwen3-Embedding-4B-Q4_K_M.gguf",
-    sha256: "2b0cf8f17b4c723c27303015383c27ec4bf2d8314bb677d05e920dd70bb0f16b",
-    size: 2_496_703_776,
-};
-
-/// The reranker: a cross-encoder that rereads the best passages against
-/// the query, run by the same engine. bge-reranker-v2-m3 (multilingual)
-/// over Qwen3-Reranker-0.6B: on the labelled set it put 7 of 8
-/// paraphrases first from keyword results (Qwen3: 6), kept the hybrid
-/// search's order (Qwen3 pushed one down), and reread 30 passages in
-/// about 390 ms against 1,400 on the Arc.
-pub const BGE_RERANKER: Asset = Asset {
-    name: "bge-reranker-v2-m3-Q8_0.gguf",
-    url: "https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve/3093af03b1a635e67b084b1d8c03c5f5e020fd05/bge-reranker-v2-m3-Q8_0.gguf",
-    sha256: "a43c7c9b11a4c1517e5bf95151960e1621d1b72f7a493364b01e386cf1aaa1d3",
-    size: 635_676_416,
-};
-
-pub const QWEN3_RERANKER: Asset = Asset {
-    name: "qwen3-reranker-0.6b-q8_0.gguf",
-    url: "https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/a02f48bb4f057028298c21fa033da2b30d7742d5/qwen3-reranker-0.6b-q8_0.gguf",
-    sha256: "22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48",
-    size: 639_153_184,
-};
 
 #[cfg(test)]
 mod tests {

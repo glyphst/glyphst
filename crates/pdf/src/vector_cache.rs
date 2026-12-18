@@ -22,13 +22,13 @@ use std::{
 use anyhow::{Context as _, Result};
 
 use crate::vector::{
-    CaptureStats, ImagePixels, LineCap, PagePath, PageRect, PathVerb, StrokeStyle, VectorDraw,
-    VectorItem, VectorPage,
+    CaptureStats, GlyphOutline, ImagePixels, LineCap, PagePath, PageRect, PathVerb, StrokeStyle,
+    VectorDraw, VectorItem, VectorPage,
 };
 
 const MAGIC: &[u8; 8] = b"GLYPHSTV";
 /// Bumped whenever the encoding or [`VectorPage`] changes.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// Draws per independently decoded segment.
 const SEGMENT_DRAWS: usize = 1 << 16;
 
@@ -322,6 +322,7 @@ const STROKE: u8 = 1;
 const IMAGE: u8 = 2;
 const CLIP_PUSH: u8 = 3;
 const CLIP_POP: u8 = 4;
+const GLYPH: u8 = 5;
 
 /// The page's bounds, stats, its distinct clips and stroke styles, then its
 /// draws referring to them; `None` for a page with raster layers.
@@ -403,6 +404,17 @@ fn encode(page: &VectorPage) -> Option<Vec<u8>> {
                 draws.u8(CLIP_POP);
                 draws.u32(clip);
             }
+            VectorItem::Glyph {
+                glyph,
+                transform,
+                color,
+            } => {
+                draws.u8(GLYPH);
+                draws.u32(clip);
+                draws.u32(*glyph);
+                transform.iter().for_each(|value| draws.f32(*value));
+                draws.0.extend_from_slice(color);
+            }
             VectorItem::Raster { .. } => return None,
         }
     }
@@ -423,6 +435,11 @@ fn encode(page: &VectorPage) -> Option<Vec<u8>> {
     out.0.extend_from_slice(&clip_table.0);
     out.u32(styles.len() as u32);
     out.0.extend_from_slice(&style_table.0);
+    out.u32(page.glyphs.len() as u32);
+    for glyph in &page.glyphs {
+        out.rect(glyph.bounds);
+        out.path(&glyph.path);
+    }
     out.u32(segments.len() as u32);
     for (count, draws) in &segments {
         out.u64(*count as u64);
@@ -461,6 +478,15 @@ fn decode(data: &[u8]) -> Option<VectorPage> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let glyph_table = (0..input.u32()?)
+        .map(|_| {
+            Some(GlyphOutline {
+                bounds: input.rect()?,
+                path: input.path()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let glyph_count = glyph_table.len() as u32;
     let segments = (0..input.u32()?)
         .map(|_| Some((input.len()?, input.len()?)))
         .collect::<Option<Vec<_>>>()?;
@@ -482,7 +508,7 @@ fn decode(data: &[u8]) -> Option<VectorPage> {
                 scope.spawn(move || {
                     let mut draws = Vec::new();
                     for &(count, data) in group {
-                        decode_draws(data, count, clips, styles, &mut draws)?;
+                        decode_draws(data, count, clips, styles, glyph_count, &mut draws)?;
                     }
                     Some(draws)
                 })
@@ -499,6 +525,7 @@ fn decode(data: &[u8]) -> Option<VectorPage> {
     }
     Some(VectorPage {
         bounds,
+        glyphs: glyph_table,
         draws,
         stats: CaptureStats {
             operations,
@@ -520,6 +547,7 @@ fn decode_draws(
     count: usize,
     clips: &[PageRect],
     styles: &[StrokeStyle],
+    glyph_count: u32,
     draws: &mut Vec<VectorDraw>,
 ) -> Option<()> {
     let mut input = Reader { data };
@@ -573,6 +601,22 @@ fn decode_draws(
                 }
             }
             CLIP_POP => VectorItem::ClipPop,
+            GLYPH => {
+                let glyph = input.u32()?;
+                if glyph >= glyph_count {
+                    return None;
+                }
+                let mut transform = [0.0; 6];
+                for value in &mut transform {
+                    *value = input.f32()?;
+                }
+                let color = input.array()?;
+                VectorItem::Glyph {
+                    glyph,
+                    transform,
+                    color,
+                }
+            }
             _ => return None,
         };
         draws.push(VectorDraw { item, clip });
@@ -607,6 +651,10 @@ mod tests {
         let draw = |item, clip| VectorDraw { item, clip };
         VectorPage {
             bounds: [0.0, 0.0, 612.0, 792.0],
+            glyphs: vec![GlyphOutline {
+                path: path.clone(),
+                bounds: [0.0, 0.0, 3.0, 4.0],
+            }],
             draws: vec![
                 draw(
                     VectorItem::ClipPush {
@@ -645,6 +693,14 @@ mod tests {
                         size: [1, 1],
                         transform: [1.0, 0.0, 0.0, 1.0, 5.0, 6.0],
                         interpolate: true,
+                    },
+                    None,
+                ),
+                draw(
+                    VectorItem::Glyph {
+                        glyph: 0,
+                        transform: [12.0, 0.0, 0.0, -12.0, 10.0, 20.0],
+                        color: [10, 20, 30, 255],
                     },
                     None,
                 ),

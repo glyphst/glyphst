@@ -143,7 +143,7 @@ impl ReaderApp {
                 });
             }
             MenuItem::Smooth => self.prefs.smooth_scrolling = !self.prefs.smooth_scrolling,
-            MenuItem::Library => self.activate(None),
+            MenuItem::Home => self.activate(None),
             MenuItem::Exit => self.set_gamepad_mode(false, ctx),
         }
     }
@@ -240,7 +240,7 @@ impl ReaderApp {
             // Home's menu.
             if let Some(Overlay::Menu { cursor }) = self.couch.overlay {
                 let view = ReaderView {
-                    title: "Library",
+                    title: "Home",
                     page: 0,
                     pages: 0,
                     outline: &[],

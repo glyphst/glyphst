@@ -8,7 +8,7 @@
 
 use crate::{agent::AgentToolDefinition, settings::AiThinkingLevel};
 
-const IDENTITY: &str = "You are the assistant built into Glyphst Reader, a PDF and EPUB reader. Help the user read, understand, analyze, and work with their documents and library. Be conversational but precise. Refer to the user in the second person and yourself in the first person. Format answers in Markdown.
+const IDENTITY: &str = "You are the assistant built into Glyphst Reader, a PDF and EPUB reader. Help the user read, understand, analyze, and work with their documents. Be conversational but precise. Refer to the user in the second person and yourself in the first person. Format answers in Markdown.
 
 Ground answers in the documents: use the attached context and your tools to read them, cite 1-based page numbers, and say when something cannot be found instead of guessing. Each user message ends with a <reader_state> block that describes the app at the time of that message; it is not written by the user.";
 
@@ -47,13 +47,9 @@ fn tool_guidance(tools: &[AgentToolDefinition]) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let mut guidance = format!(
-        "You can call these tools:\n{list}\n\nCall independent reading tools together in one turn. Prefer text tools before rendering pages. Tools that change the user's data (annotations, bookmarks, the library) take effect immediately and the user can undo them, so make the changes they ask for without asking for confirmation, then say what you changed. Do not claim tool results you did not receive."
-    );
-    if tools.iter().any(|tool| tool.name == "search_library") {
-        guidance.push_str(" When you use passages from the library, cite each as a Markdown link with its glyphst:// link, such as [Vaswani 2017, p. 5](glyphst://open?id=12&page=5&chunk=381); the user opens it with a click.");
-    }
-    Some(guidance)
+    Some(format!(
+        "You can call these tools:\n{list}\n\nCall independent reading tools together in one turn. Prefer text tools before rendering pages. Tools that change the user's data (annotations, bookmarks) take effect immediately and the user can undo them, so make the changes they ask for without asking for confirmation, then say what you changed. Do not claim tool results you did not receive."
+    ))
 }
 
 /// A document as the reader shows it.
@@ -82,9 +78,6 @@ pub struct ReaderState {
     pub selected_pages: Vec<usize>,
     /// The other open documents.
     pub other_documents: Vec<DocumentFacts>,
-    /// Asking about the whole library, of this many items, rather than a
-    /// document.
-    pub library_items: Option<usize>,
 }
 
 impl ReaderState {
@@ -102,12 +95,7 @@ impl ReaderState {
                     lines.push(line);
                 }
             }
-            None => match self.library_items {
-                Some(items) => lines.push(format!(
-                    "No document is open: the question is about the user's library ({items} items). Find passages with search_library and cite them."
-                )),
-                None => lines.push("No document is open.".to_string()),
-            },
+            None => lines.push("No document is open.".to_string()),
         }
         if let Some(chars) = self.selection_chars {
             lines.push(format!("Selected text: {chars} characters"));
@@ -188,7 +176,6 @@ mod tests {
             selection_chars: Some(120),
             selected_pages: vec![3, 4],
             other_documents: Vec::new(),
-            library_items: None,
         };
         assert_eq!(
             state.block(),
@@ -199,15 +186,5 @@ mod tests {
                 .block()
                 .contains("No document is open.")
         );
-        let library = ReaderState {
-            library_items: Some(128),
-            ..ReaderState::default()
-        }
-        .block();
-        assert!(
-            library.contains("about the user's library (128 items)"),
-            "{library}"
-        );
-        assert!(library.contains("search_library"));
     }
 }

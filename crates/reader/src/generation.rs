@@ -100,6 +100,24 @@ impl PageSketch {
                         boxes.push((order, rect, "frame"));
                     }
                 }
+                VectorItem::Glyph {
+                    glyph, transform, ..
+                } => {
+                    let Some(outline) = page.glyphs.get(*glyph as usize) else {
+                        continue;
+                    };
+                    let [x0, y0, x1, y1] = outline.bounds;
+                    let [a, b, c, d, e, f] = *transform;
+                    let corners = [
+                        [a * x0 + c * y0 + e, b * x0 + d * y0 + f],
+                        [a * x1 + c * y0 + e, b * x1 + d * y0 + f],
+                        [a * x0 + c * y1 + e, b * x0 + d * y1 + f],
+                        [a * x1 + c * y1 + e, b * x1 + d * y1 + f],
+                    ];
+                    if let Some(rect) = points_bounds(&corners).and_then(clipped) {
+                        glyphs.push((order, rect));
+                    }
+                }
                 VectorItem::Stroke { path, .. } => {
                     for line in polylines(path) {
                         let length = polyline_length(&line);
@@ -1450,6 +1468,7 @@ mod tests {
     fn page(draws: Vec<VectorDraw>) -> VectorPage {
         VectorPage {
             bounds: [0.0, 0.0, 600.0, 800.0],
+            glyphs: Vec::new(),
             draws,
             stats: Default::default(),
         }

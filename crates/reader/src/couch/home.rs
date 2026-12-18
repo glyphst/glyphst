@@ -246,7 +246,7 @@ fn hero_text(ui: &egui::Ui, screen: Rect, doc: &Doc, t: &Tokens) {
     let kicker = if doc.opened.is_some() {
         "continue reading"
     } else {
-        "in your library"
+        "recent"
     };
     painter.text(
         pos2(left, y),
@@ -265,11 +265,7 @@ fn hero_text(ui: &egui::Ui, screen: Rect, doc: &Doc, t: &Tokens) {
     painter.galley(pos2(left, y), galley, t.text);
     y += height + 14.0;
     let pages = doc.pages();
-    let mut meta = vec![];
-    if !doc.authors.is_empty() {
-        meta.push(doc.authors.clone());
-    }
-    meta.push(doc.kind.clone());
+    let mut meta = vec![doc.kind.clone()];
     if let Some(pages) = pages {
         meta.push(format!("{pages} pages"));
     }
@@ -313,8 +309,8 @@ fn hero_text(ui: &egui::Ui, screen: Rect, doc: &Doc, t: &Tokens) {
     }
 }
 
-/// The brand and the library at the left; the pad, its battery and the
-/// clock at the right.
+/// The brand and the recent book count at the left; the pad, its battery
+/// and the clock at the right.
 fn top_bar(ui: &egui::Ui, screen: Rect, view: &HomeView<'_>, books: usize, t: &Tokens) {
     let painter = ui.painter();
     let y = screen.top() + 36.0;
@@ -332,10 +328,15 @@ fn top_bar(ui: &egui::Ui, screen: Rect, view: &HomeView<'_>, books: usize, t: &T
         t.accent,
     );
     x = g.right() + 36.0;
+    let count = if books == 1 {
+        "recent · 1 book".to_owned()
+    } else {
+        format!("recent · {books} books")
+    };
     painter.text(
         pos2(x, y),
         Align2::LEFT_CENTER,
-        format!("library · {books} books"),
+        count,
         theme::mono(15.0),
         t.muted,
     );

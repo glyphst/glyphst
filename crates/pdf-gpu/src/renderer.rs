@@ -10,12 +10,14 @@ use wgpu::util::DeviceExt as _;
 
 use crate::{
     OffscreenTarget,
+    atlas::GlyphEntry,
     prepare::{
-        Batch, BatchKind, CoveragePath, FillVertex, PreparedImage, PreparedPage, StrokeSegment,
+        Batch, BatchKind, CoveragePath, FillVertex, NO_CLIP, PreparedImage, PreparedPage,
+        StrokeSegment,
     },
 };
 
-pub const SAMPLE_COUNT: u32 = 4;
+pub const SAMPLE_COUNT: u32 = 1;
 
 /// Render passes drawing pages need a stencil attachment of this format with
 /// [`SAMPLE_COUNT`] samples, cleared to zero; non-rectangular clips use it.
@@ -45,6 +47,9 @@ pub struct DrawOptions {
     /// The camera slot, below `CAMERA_SLOTS - 1`; drawings of one page in
     /// one frame each take their own.
     pub slot: u32,
+    /// Optional minimum stroke width in device pixels (clamped to `0.0..=4.0`;
+    /// `0.0` disables the floor while keeping MuPDF's `< 0.1 px` hairline rule).
+    pub min_stroke_width_px: f32,
 }
 
 impl Default for DrawOptions {
@@ -54,6 +59,7 @@ impl Default for DrawOptions {
             opacity: 1.0,
             stencil: 0,
             slot: 0,
+            min_stroke_width_px: 0.0,
         }
     }
 }
@@ -227,7 +233,8 @@ struct CameraUniform {
     scale: f32,
     opacity: f32,
     viewport: [f32; 2],
-    _padding2: [f32; 2],
+    min_stroke_width: f32,
+    _padding2: f32,
     /// Row-major page-to-view rotation.
     axes: [f32; 4],
 }
@@ -252,8 +259,11 @@ pub struct Renderer {
     fill: wgpu::RenderPipeline,
     /// Stroke segments and coverage fills.
     vectors: wgpu::RenderPipeline,
-    /// The coverage bind group of levels without coverage fills.
+    /// The coverage bind group of levels without coverage fills or glyphs.
     no_coverage: wgpu::BindGroup,
+    /// Shared fallback bindings when a page has no glyph raster atlas.
+    dummy_glyph_entries: wgpu::Buffer,
+    dummy_atlas_view: wgpu::TextureView,
     layer: wgpu::RenderPipeline,
     clip_push: wgpu::RenderPipeline,
     clip_pop: wgpu::RenderPipeline,
@@ -473,7 +483,31 @@ impl Renderer {
         };
         let coverage_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pdf_gpu_coverage"),
-            entries: &[storage(0), storage(1), storage(2), storage(3)],
+            entries: &[
+                storage(0),
+                storage(1),
+                storage(2),
+                storage(3),
+                storage(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                storage(7),
+                storage(8),
+            ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("pdf_gpu_layer"),
@@ -547,7 +581,7 @@ impl Renderer {
             "pdf_gpu_fill",
             "vs_fill",
             "fs_fill",
-            &[Some(&camera_layout)],
+            &[Some(&camera_layout), Some(&coverage_layout)],
             &[Some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<FillVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -582,7 +616,11 @@ impl Renderer {
             "pdf_gpu_layer",
             "vs_layer",
             "fs_layer",
-            &[Some(&camera_layout), Some(&layer_layout)],
+            &[
+                Some(&camera_layout),
+                Some(&coverage_layout),
+                Some(&layer_layout),
+            ],
             &[Some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<LayerVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -593,27 +631,27 @@ impl Renderer {
             wgpu::ColorWrites::ALL,
         );
 
-        let fill_layout = [Some(wgpu::VertexBufferLayout {
+        let clip_layout = [Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<FillVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
         })];
         let clip_push = pipeline(
             "pdf_gpu_clip_push",
-            "vs_fill",
-            "fs_fill",
+            "vs_clip",
+            "fs_clip",
             &[Some(&camera_layout)],
-            &fill_layout,
+            &clip_layout,
             wgpu::PrimitiveTopology::TriangleList,
             stencil_state(wgpu::StencilOperation::IncrementClamp, 0xff),
             wgpu::ColorWrites::empty(),
         );
         let clip_pop = pipeline(
             "pdf_gpu_clip_pop",
-            "vs_fill",
-            "fs_fill",
+            "vs_clip",
+            "fs_clip",
             &[Some(&camera_layout)],
-            &fill_layout,
+            &clip_layout,
             wgpu::PrimitiveTopology::TriangleList,
             stencil_state(wgpu::StencilOperation::DecrementClamp, 0xff),
             wgpu::ColorWrites::empty(),
@@ -650,7 +688,36 @@ impl Renderer {
             wgpu::ColorWrites::empty(),
         );
 
-        let no_coverage = coverage_bind_group(device, &coverage_layout, &[0; 4]).1;
+        let dummy_glyph_entries = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pdf_gpu_dummy_glyph_entries"),
+            size: size_of::<GlyphEntry>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let dummy_atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pdf_gpu_dummy_glyph_atlas"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_atlas_view = dummy_atlas.create_view(&Default::default());
+        let no_coverage = coverage_bind_group(
+            device,
+            &coverage_layout,
+            &[0; 6],
+            &dummy_glyph_entries,
+            &dummy_atlas_view,
+            &mip_sampler,
+        )
+        .1;
         Self {
             format,
             camera_layout,
@@ -662,6 +729,8 @@ impl Renderer {
             fill,
             vectors,
             no_coverage,
+            dummy_glyph_entries,
+            dummy_atlas_view,
             layer,
             clip_push,
             clip_pop,
@@ -731,6 +800,62 @@ impl Renderer {
                 })
             })
         };
+        let mut atlas_bytes = 0u64;
+        let glyph_entries = (!prepared.glyph_entries.is_empty()).then(|| {
+            let len = size_of_val(prepared.glyph_entries.as_slice());
+            writes.push((
+                Write::GlyphEntries,
+                UploadItem {
+                    len: len as u64,
+                    unit: wgpu::COPY_BUFFER_ALIGNMENT,
+                },
+            ));
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pdf_gpu_glyph_entries"),
+                size: (len as u64)
+                    .max(size_of::<GlyphEntry>() as u64)
+                    .next_multiple_of(4),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            atlas_bytes += buf.size();
+            buf
+        });
+        let atlas_texture = prepared.glyph_atlas.as_ref().map(|atlas| {
+            let mip_level_count = atlas.mip_level_count();
+            for mip in 0..mip_level_count {
+                let [width, height] = atlas.mip(mip).1;
+                writes.push((
+                    Write::Atlas { mip },
+                    UploadItem {
+                        len: u64::from(width) * u64::from(height),
+                        unit: u64::from(width),
+                    },
+                ));
+            }
+            atlas_bytes += atlas.total_bytes();
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pdf_gpu_glyph_atlas"),
+                size: wgpu::Extent3d {
+                    width: atlas.size[0],
+                    height: atlas.size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        });
+        let atlas_view = atlas_texture
+            .as_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        let bound_glyph_entries = glyph_entries.as_ref().unwrap_or(&self.dummy_glyph_entries);
+        let bound_atlas_view = atlas_view.as_ref().unwrap_or(&self.dummy_atlas_view);
+        let has_atlas = prepared.glyph_atlas.is_some();
+
         let levels: Vec<GpuLevel> = prepared
             .levels
             .iter()
@@ -744,6 +869,8 @@ impl Renderer {
                     size_of_val(level.coverage_segments.as_slice()),
                     size_of_val(level.bands.as_slice()),
                     size_of_val(level.band_entries.as_slice()),
+                    size_of_val(level.clip_nodes.as_slice()),
+                    size_of_val(level.cell_data.as_slice()),
                 ];
                 for (part, len) in sizes.into_iter().enumerate() {
                     if len > 0 {
@@ -769,8 +896,18 @@ impl Renderer {
                         wgpu::BufferUsages::INDEX,
                     ),
                     segments: buffer("pdf_gpu_segments", sizes[2], wgpu::BufferUsages::VERTEX),
-                    coverage: (sizes[3] > 0)
-                        .then(|| coverage_bind_group(device, &self.coverage_layout, &sizes[3..])),
+                    coverage: (sizes[3] > 0 || sizes[7] > 0 || sizes[8] > 0 || has_atlas).then(
+                        || {
+                            coverage_bind_group(
+                                device,
+                                &self.coverage_layout,
+                                &sizes[3..],
+                                bound_glyph_entries,
+                                bound_atlas_view,
+                                &self.mip_sampler,
+                            )
+                        },
+                    ),
                     batches: level.batches.clone(),
                 }
             })
@@ -855,7 +992,8 @@ impl Renderer {
             })
             .map(wgpu::Buffer::size)
             .sum::<u64>()
-            + image_bytes;
+            + image_bytes
+            + atlas_bytes;
         let gpu = GpuPage {
             bounds: prepared.bounds,
             camera,
@@ -876,6 +1014,8 @@ impl Renderer {
             page,
             gpu,
             textures,
+            glyph_entries,
+            atlas_texture,
             writes,
             items,
             preview_items,
@@ -1309,9 +1449,10 @@ impl Renderer {
                 stats.used_overview = true;
                 if let Some([x, y, width, height]) = camera.scissor(bounds) {
                     pass.set_bind_group(0, &page.camera_bind_group, &[camera_offset(options)]);
+                    pass.set_bind_group(1, &self.no_coverage, &[]);
                     pass.set_scissor_rect(x, y, width, height);
                     pass.set_stencil_reference(options.stencil);
-                    self.draw_layer(&overview.layer, pass);
+                    self.draw_layer(&overview.layer, 0, pass);
                     stats.draw_calls += 1;
                     reset_scissor(pass, camera);
                 }
@@ -1327,11 +1468,11 @@ impl Renderer {
         stats
     }
 
-    fn draw_layer(&self, layer: &RasterLayer, pass: &mut wgpu::RenderPass<'_>) {
+    fn draw_layer(&self, layer: &RasterLayer, clip_instance: u32, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.layer);
-        pass.set_bind_group(1, &layer.bind_group, &[]);
+        pass.set_bind_group(2, &layer.bind_group, &[]);
         pass.set_vertex_buffer(0, layer.vertices.slice(..));
-        pass.draw(0..4, 0..1);
+        pass.draw(0..4, clip_instance..clip_instance + 1);
     }
 
     fn write_camera(
@@ -1341,6 +1482,11 @@ impl Renderer {
         camera: &Camera,
         options: DrawOptions,
     ) {
+        let min_stroke_width = if options.min_stroke_width_px.is_finite() {
+            options.min_stroke_width_px.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
         queue.write_buffer(
             &page.camera,
             u64::from(camera_offset(options)),
@@ -1349,7 +1495,8 @@ impl Renderer {
                 scale: camera.scale,
                 opacity: options.opacity.clamp(0.0, 1.0),
                 viewport: [camera.viewport[0] as f32, camera.viewport[1] as f32],
-                _padding2: [0.0; 2],
+                min_stroke_width,
+                _padding2: 0.0,
                 axes: camera.axes(),
             }),
         );
@@ -1424,9 +1571,14 @@ impl Renderer {
         }
 
         pass.set_bind_group(0, &page.camera_bind_group, &[camera_offset(options)]);
+        let level_coverage = level
+            .coverage
+            .as_ref()
+            .map_or(&self.no_coverage, |(_, group)| group);
         let mut skipped_pops = Vec::new();
-        // Layers and images bind their textures to group 1 in its place.
+        // `fill`, `vectors`, and `layer` all share `(camera @ 0, coverage @ 1)`.
         let mut coverage_bound = false;
+        let clip_instance = |node: u32| if node == NO_CLIP { 0 } else { node + 1 };
         for (index, (batch, work)) in level.batches.iter().zip(&work).enumerate() {
             let Some((scissor, ranges)) = work else {
                 continue;
@@ -1448,6 +1600,7 @@ impl Renderer {
                         range,
                         pass,
                     );
+                    coverage_bound = false;
                 }
                 BatchKind::ClipPop(range) => {
                     if skipped_pops.last() == Some(&index) {
@@ -1463,6 +1616,7 @@ impl Renderer {
                         range,
                         pass,
                     );
+                    coverage_bound = false;
                 }
                 BatchKind::Fills(_) => {
                     let (Some(vertices), Some(indices)) =
@@ -1472,12 +1626,17 @@ impl Renderer {
                     };
                     pass.set_stencil_reference(batch.depth | options.stencil);
                     pass.set_pipeline(&self.fill);
+                    if !coverage_bound {
+                        pass.set_bind_group(1, level_coverage, &[]);
+                        coverage_bound = true;
+                    }
                     pass.set_vertex_buffer(0, vertices.slice(..));
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    let inst = clip_instance(batch.clip_node);
                     for range in ranges.iter() {
                         stats.draw_calls += 1;
                         stats.triangles += range.len() / 3;
-                        pass.draw_indexed(range.clone(), 0, 0..1);
+                        pass.draw_indexed(range.clone(), 0, inst..inst + 1);
                     }
                 }
                 BatchKind::Vectors(_) => {
@@ -1487,8 +1646,7 @@ impl Renderer {
                     pass.set_stencil_reference(batch.depth | options.stencil);
                     pass.set_pipeline(&self.vectors);
                     if !coverage_bound {
-                        let coverage = level.coverage.as_ref().map(|(_, group)| group);
-                        pass.set_bind_group(1, coverage.unwrap_or(&self.no_coverage), &[]);
+                        pass.set_bind_group(1, level_coverage, &[]);
                         coverage_bound = true;
                     }
                     pass.set_vertex_buffer(0, segments.slice(..));
@@ -1501,17 +1659,23 @@ impl Renderer {
                 BatchKind::Raster(layer) => {
                     if let Some(Some(layer)) = page.layers.get(*layer) {
                         pass.set_stencil_reference(batch.depth | options.stencil);
+                        if !coverage_bound {
+                            pass.set_bind_group(1, level_coverage, &[]);
+                            coverage_bound = true;
+                        }
                         stats.draw_calls += 1;
-                        self.draw_layer(layer, pass);
-                        coverage_bound = false;
+                        self.draw_layer(layer, clip_instance(batch.clip_node), pass);
                     }
                 }
                 BatchKind::Image(image) => {
                     if let Some(Some(image)) = page.images.get(*image) {
                         pass.set_stencil_reference(batch.depth | options.stencil);
+                        if !coverage_bound {
+                            pass.set_bind_group(1, level_coverage, &[]);
+                            coverage_bound = true;
+                        }
                         stats.draw_calls += 1;
-                        self.draw_layer(image, pass);
-                        coverage_bound = false;
+                        self.draw_layer(image, clip_instance(batch.clip_node), pass);
                     }
                 }
             }
@@ -1561,6 +1725,9 @@ fn coverage_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     sizes: &[usize],
+    glyph_entries: &wgpu::Buffer,
+    atlas_view: &wgpu::TextureView,
+    atlas_sampler: &wgpu::Sampler,
 ) -> (Vec<wgpu::Buffer>, wgpu::BindGroup) {
     let buffers: Vec<wgpu::Buffer> = sizes
         .iter()
@@ -1575,14 +1742,27 @@ fn coverage_bind_group(
             })
         })
         .collect();
-    let entries: Vec<wgpu::BindGroupEntry> = buffers
+    let bindings = [0u32, 1, 2, 3, 7, 8];
+    let mut entries: Vec<wgpu::BindGroupEntry> = buffers
         .iter()
-        .enumerate()
-        .map(|(binding, buffer)| wgpu::BindGroupEntry {
-            binding: binding as u32,
+        .zip(bindings)
+        .map(|(buffer, binding)| wgpu::BindGroupEntry {
+            binding,
             resource: buffer.as_entire_binding(),
         })
         .collect();
+    entries.push(wgpu::BindGroupEntry {
+        binding: 4,
+        resource: glyph_entries.as_entire_binding(),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 5,
+        resource: wgpu::BindingResource::TextureView(atlas_view),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 6,
+        resource: wgpu::BindingResource::Sampler(atlas_sampler),
+    });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pdf_gpu_coverage"),
         layout,
@@ -1647,6 +1827,8 @@ pub struct PageUpload<P> {
     /// The page being filled, drawable once its coarsest level is written.
     gpu: GpuPage,
     textures: Vec<wgpu::Texture>,
+    glyph_entries: Option<wgpu::Buffer>,
+    atlas_texture: Option<wgpu::Texture>,
     writes: Vec<Write>,
     items: Vec<UploadItem>,
     /// Items before this one (the coarsest level and the images) are
@@ -1665,13 +1847,15 @@ pub struct PageUpload<P> {
 enum Write {
     Level { level: usize, part: usize },
     Image { image: usize, mip: u32 },
+    GlyphEntries,
+    Atlas { mip: u32 },
 }
 
-/// Where a write goes in an upload: the coarsest level, the images, then
-/// the finer levels.
+/// Where a write goes in an upload: the coarsest level and shared glyph atlas,
+/// the images, then the finer levels.
 fn write_order(write: Write) -> usize {
     match write {
-        Write::Level { level: 0, .. } => 0,
+        Write::Level { level: 0, .. } | Write::GlyphEntries | Write::Atlas { .. } => 0,
         Write::Image { .. } => 1,
         Write::Level { level, .. } => level + 1,
     }
@@ -1802,7 +1986,9 @@ impl<P: Borrow<PreparedPage>> PageUpload<P> {
                                 3 => bytemuck::cast_slice(&prepared.coverage_paths),
                                 4 => bytemuck::cast_slice(&prepared.coverage_segments),
                                 5 => bytemuck::cast_slice(&prepared.bands),
-                                _ => bytemuck::cast_slice(&prepared.band_entries),
+                                6 => bytemuck::cast_slice(&prepared.band_entries),
+                                7 => bytemuck::cast_slice(&prepared.clip_nodes),
+                                _ => bytemuck::cast_slice(&prepared.cell_data),
                             };
                             let buffer =
                                 gpu.coverage.as_ref().map(|(buffers, _)| &buffers[part - 3]);
@@ -1825,8 +2011,27 @@ impl<P: Borrow<PreparedPage>> PageUpload<P> {
                         mip,
                         pixels,
                         width,
+                        4,
                         bytes,
                     );
+                }
+                Write::GlyphEntries => {
+                    let source: &[u8] = bytemuck::cast_slice(&page.glyph_entries);
+                    if let (Some(buffer), Some(size)) = (
+                        self.glyph_entries.as_ref(),
+                        wgpu::BufferSize::new(range.len() as u64),
+                    ) {
+                        belt.write_buffer(encoder, buffer, bytes.start, size)
+                            .copy_from_slice(&source[range]);
+                    }
+                }
+                Write::Atlas { mip } => {
+                    if let (Some(atlas), Some(texture)) =
+                        (page.glyph_atlas.as_ref(), self.atlas_texture.as_ref())
+                    {
+                        let (pixels, [width, _]) = atlas.mip(mip);
+                        write_rows(encoder, belt, texture, mip, pixels, width, 1, bytes);
+                    }
                 }
             }
         }
@@ -1900,6 +2105,7 @@ impl LayerUpload {
                 0,
                 &self.rgba,
                 self.size[0],
+                4,
                 bytes,
             );
         }
@@ -1939,8 +2145,10 @@ fn submit_writes(
     done
 }
 
-/// Copies whole rows `bytes` of a `width`-pixel RGBA8 image into `mip` of
-/// `texture` through `belt`, padding rows to the copy alignment.
+/// Copies whole rows `bytes` of a `width`-pixel image (`bytes_per_pixel` 1 or
+/// 4) into `mip` of `texture` through `belt`, padding rows to the copy
+/// alignment.
+#[allow(clippy::too_many_arguments)]
 fn write_rows(
     encoder: &mut wgpu::CommandEncoder,
     belt: &mut wgpu::util::StagingBelt,
@@ -1948,9 +2156,10 @@ fn write_rows(
     mip: u32,
     pixels: &[u8],
     width: u32,
+    bytes_per_pixel: usize,
     bytes: Range<u64>,
 ) {
-    let row_bytes = width as usize * 4;
+    let row_bytes = width as usize * bytes_per_pixel;
     let padded = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
     let range = bytes.start as usize..bytes.end as usize;
     let (first_row, rows) = (range.start / row_bytes, range.len() / row_bytes);
@@ -2297,6 +2506,7 @@ mod tests {
                 kind: BatchKind::Vectors(0..2),
                 clip: None,
                 depth: 0,
+                clip_node: NO_CLIP,
                 chunks: vec![
                     crate::prepare::Chunk {
                         range: 0..1,
@@ -2380,6 +2590,8 @@ mod tests {
             .map(|(write, _)| match *write {
                 Write::Level { level, .. } => format!("L{level}"),
                 Write::Image { .. } => "I".into(),
+                Write::GlyphEntries => "GE".into(),
+                Write::Atlas { mip } => format!("A{mip}"),
             })
             .collect();
         assert_eq!(order, ["L0", "L0", "I", "I", "L1", "L1", "L2"]);
@@ -2483,5 +2695,382 @@ mod tests {
         assert_eq!(rotate([0.0, 1.0], 1), [-1.0, 0.0]);
         assert_eq!(rotate([1.0, 2.0], 2), [-1.0, -2.0]);
         assert_eq!(rotate(rotate([3.0, 4.0], 1), 3), [3.0, 4.0]);
+    }
+
+    #[test]
+    fn stroke_area_coverage_conserves_ink_and_respects_caps_and_floor() {
+        use glyphst_pdf::vector::{
+            LineCap, PagePath, PathVerb, StrokeStyle, VectorDraw, VectorItem, VectorPage,
+        };
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let measure_ink = |p0: [f32; 2],
+                           p1: [f32; 2],
+                           width: f32,
+                           start_cap: LineCap,
+                           end_cap: LineCap,
+                           min_w: f32|
+         -> f64 {
+            let page = VectorPage {
+                bounds: [0.0, 0.0, 64.0, 64.0],
+                draws: vec![VectorDraw {
+                    item: VectorItem::Stroke {
+                        path: PagePath {
+                            verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
+                            points: vec![p0, p1],
+                        },
+                        style: StrokeStyle {
+                            width,
+                            start_cap,
+                            end_cap,
+                            dash_cap: LineCap::Butt,
+                            dashes: Vec::new(),
+                            dash_phase: 0.0,
+                        },
+                        color: [0, 0, 0, 255],
+                    },
+                    clip: None,
+                }],
+                ..VectorPage::default()
+            };
+            let gpu = renderer.upload(&device, &queue, &PreparedPage::new(&page));
+            let target = OffscreenTarget::new(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                [64, 64],
+                wgpu::TextureUsages::COPY_SRC,
+            );
+            let camera = Camera::fitting([0.0, 0.0, 64.0, 64.0], [64, 64]);
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256 * 64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = target.begin_pass(&mut encoder, wgpu::Color::WHITE);
+                let opts = DrawOptions {
+                    min_stroke_width_px: min_w,
+                    ..DrawOptions::default()
+                };
+                renderer.draw_with(&queue, &gpu, &camera, opts, &mut pass);
+            }
+            encoder.copy_texture_to_buffer(
+                target.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &read,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = read.slice(..).get_mapped_range().unwrap();
+            let mut ink = 0.0f64;
+            for y in 0..64 {
+                for x in 0..64 {
+                    ink += f64::from(255 - data[y * 256 + x * 4]) / 255.0;
+                }
+            }
+            ink
+        };
+        // Ink conservation across widths and angles (butt caps).
+        for width in [0.25f32, 0.5, 1.0, 2.5] {
+            for deg in [0.0f32, 27.0, 45.0] {
+                let rad = deg.to_radians();
+                let len = 20.0f32;
+                let p0 = [32.0 - 0.5 * len * rad.cos(), 32.0 - 0.5 * len * rad.sin()];
+                let p1 = [32.0 + 0.5 * len * rad.cos(), 32.0 + 0.5 * len * rad.sin()];
+                let got = measure_ink(p0, p1, width, LineCap::Butt, LineCap::Butt, 0.0);
+                let expected = f64::from(len) * f64::from(width);
+                assert!(
+                    (got - expected).abs() < 0.35,
+                    "width={width} deg={deg}: got={got:.4} expected={expected:.4}"
+                );
+            }
+        }
+        // Asymmetric caps: butt start + round end.
+        let r = 2.0f64;
+        let asym = measure_ink(
+            [20.0, 32.0],
+            [40.0, 32.0],
+            4.0,
+            LineCap::Butt,
+            LineCap::Round,
+            0.0,
+        );
+        let expected_asym = 20.0 * 4.0 + 0.5 * std::f64::consts::PI * r * r;
+        assert!(
+            (asym - expected_asym).abs() < 0.4,
+            "asym: got={asym:.4} expected={expected_asym:.4}"
+        );
+        // Zero-length butt produces zero ink; round dot of diameter 1 produces pi/4.
+        let zero_butt = measure_ink(
+            [32.5, 32.5],
+            [32.5, 32.5],
+            1.0,
+            LineCap::Butt,
+            LineCap::Butt,
+            0.0,
+        );
+        assert_eq!(zero_butt, 0.0);
+        let dot_page = VectorPage {
+            bounds: [0.0, 0.0, 64.0, 64.0],
+            draws: vec![VectorDraw {
+                item: VectorItem::Stroke {
+                    path: PagePath {
+                        verbs: vec![PathVerb::MoveTo],
+                        points: vec![[32.5, 32.5]],
+                    },
+                    style: StrokeStyle {
+                        width: 1.0,
+                        start_cap: LineCap::Round,
+                        end_cap: LineCap::Round,
+                        dash_cap: LineCap::Round,
+                        dashes: Vec::new(),
+                        dash_phase: 0.0,
+                    },
+                    color: [0, 0, 0, 255],
+                },
+                clip: None,
+            }],
+            ..VectorPage::default()
+        };
+        let gpu = renderer.upload(&device, &queue, &PreparedPage::new(&dot_page));
+        let target = OffscreenTarget::new(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            [64, 64],
+            wgpu::TextureUsages::COPY_SRC,
+        );
+        let camera = Camera::fitting([0.0, 0.0, 64.0, 64.0], [64, 64]);
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * 64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin_pass(&mut encoder, wgpu::Color::WHITE);
+            renderer.draw(&queue, &gpu, &camera, &mut pass);
+        }
+        encoder.copy_texture_to_buffer(
+            target.texture().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(64),
+                },
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = read.slice(..).get_mapped_range().unwrap();
+        let dot_ink: f64 = (0..64)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .map(|(x, y)| f64::from(255 - data[y * 256 + x * 4]) / 255.0)
+            .sum();
+        assert!(
+            (dot_ink - std::f64::consts::FRAC_PI_4).abs() < 0.02,
+            "dot_ink={dot_ink:.4}"
+        );
+
+        // Minimum stroke width floor thickens a 0.25 px stroke to 1.0 px.
+        let floored = measure_ink(
+            [20.0, 32.0],
+            [40.0, 32.0],
+            0.25,
+            LineCap::Butt,
+            LineCap::Butt,
+            1.0,
+        );
+        let one_px = measure_ink(
+            [20.0, 32.0],
+            [40.0, 32.0],
+            1.0,
+            LineCap::Butt,
+            LineCap::Butt,
+            0.0,
+        );
+        assert!(
+            (floored - one_px).abs() < 0.05,
+            "floored={floored:.4} one_px={one_px:.4}"
+        );
+    }
+
+    #[test]
+    fn analytic_clip_chains_do_not_double_fade_and_clip_images() {
+        use glyphst_pdf::vector::{
+            ImagePixels, PagePath, PathVerb, VectorDraw, VectorItem, VectorPage,
+        };
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let render_page = |page: &VectorPage| -> Vec<u8> {
+            let prepared = PreparedPage::new(page);
+            assert!(
+                prepared
+                    .exact()
+                    .batches
+                    .iter()
+                    .all(|b| !matches!(b.kind, BatchKind::ClipPush(..) | BatchKind::ClipPop(_))),
+                "expected analytic clips without stencil batches"
+            );
+            let gpu = renderer.upload(&device, &queue, &prepared);
+            let target = OffscreenTarget::new(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                [64, 64],
+                wgpu::TextureUsages::COPY_SRC,
+            );
+            let camera = Camera::fitting([0.0, 0.0, 64.0, 64.0], [64, 64]);
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256 * 64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = target.begin_pass(&mut encoder, wgpu::Color::WHITE);
+                renderer.draw(&queue, &gpu, &camera, &mut pass);
+            }
+            encoder.copy_texture_to_buffer(
+                target.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &read,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let mapped = read.slice(..).get_mapped_range().unwrap();
+            mapped.to_vec()
+        };
+
+        let tri = PagePath {
+            verbs: vec![
+                PathVerb::MoveTo,
+                PathVerb::LineTo,
+                PathVerb::LineTo,
+                PathVerb::Close,
+            ],
+            points: vec![[8.25, 8.25], [56.75, 16.5], [14.5, 55.25]],
+        };
+        let rect = PagePath {
+            verbs: vec![
+                PathVerb::MoveTo,
+                PathVerb::LineTo,
+                PathVerb::LineTo,
+                PathVerb::LineTo,
+                PathVerb::Close,
+            ],
+            points: vec![[0.0, 0.0], [64.0, 0.0], [64.0, 64.0], [0.0, 64.0]],
+        };
+        let d = |item| VectorDraw { item, clip: None };
+        let once = VectorPage {
+            bounds: [0.0, 0.0, 64.0, 64.0],
+            draws: vec![
+                d(VectorItem::ClipPush {
+                    path: tri.clone(),
+                    even_odd: false,
+                }),
+                d(VectorItem::Fill {
+                    path: rect.clone(),
+                    even_odd: false,
+                    color: [0, 0, 0, 255],
+                }),
+                d(VectorItem::ClipPop),
+            ],
+            ..VectorPage::default()
+        };
+        let twice = VectorPage {
+            bounds: [0.0, 0.0, 64.0, 64.0],
+            draws: vec![
+                d(VectorItem::ClipPush {
+                    path: tri.clone(),
+                    even_odd: false,
+                }),
+                d(VectorItem::ClipPush {
+                    path: tri.clone(),
+                    even_odd: false,
+                }),
+                d(VectorItem::Fill {
+                    path: rect,
+                    even_odd: false,
+                    color: [0, 0, 0, 255],
+                }),
+                d(VectorItem::ClipPop),
+                d(VectorItem::ClipPop),
+            ],
+            ..VectorPage::default()
+        };
+        let img = VectorPage {
+            bounds: [0.0, 0.0, 64.0, 64.0],
+            draws: vec![
+                d(VectorItem::ClipPush {
+                    path: tri,
+                    even_odd: false,
+                }),
+                d(VectorItem::Image {
+                    rgba: ImagePixels(vec![0, 0, 0, 255].into()),
+                    size: [1, 1],
+                    transform: [64.0, 0.0, 0.0, 64.0, 0.0, 0.0],
+                    interpolate: false,
+                }),
+                d(VectorItem::ClipPop),
+            ],
+            ..VectorPage::default()
+        };
+        let px_once = render_page(&once);
+        let px_twice = render_page(&twice);
+        let px_img = render_page(&img);
+        assert_eq!(px_once, px_twice, "coincident clips must not double-fade");
+        assert_eq!(px_once, px_img, "clipped image matches clipped solid fill");
+        // Verify antialiasing produced intermediate edge pixels (not binary 0/255).
+        let aa_pixels = px_once
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 0 && p[0] < 255)
+            .count();
+        assert!(aa_pixels > 20, "expected AA edge pixels, got {aa_pixels}");
+        // Outside corner is white; interior pixel is black.
+        assert_eq!(px_once[0], 255);
+        assert_eq!(px_once[24 * 256 + 24 * 4], 0);
     }
 }

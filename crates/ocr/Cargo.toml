@@ -17,15 +17,15 @@ log.workspace = true
 # pdf-inspector runs it); Apache-2.0. The runtime is loaded at run time
 # from the downloaded release (or ORT_DYLIB_PATH), never linked; no models
 # are downloaded by oar-ocr itself.
-oar-ocr = { version = "0.10.1", default-features = false, features = ["simd"] }
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
+oar-ocr = { version = "0.12.0", default-features = false, features = ["simd", "indra"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 # PaddleOCR-VL and PP-DocLayoutV3 on the CPU through Candle; Apache-2.0.
-oar-ocr-vl = { version = "0.10.1", default-features = false }
+oar-ocr-vl = { version = "0.12.0", default-features = false }
 
 # The GPU's execution provider: CUDA with an NVIDIA card (the runtime's
 # CUDA build), CoreML on a Mac.
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-oar-ocr = { version = "0.10.1", default-features = false, features = ["simd", "cuda"] }
+oar-ocr = { version = "0.12.0", default-features = false, features = ["simd", "indra", "cuda"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-oar-ocr = { version = "0.10.1", default-features = false, features = ["simd", "coreml"] }
+oar-ocr = { version = "0.12.0", default-features = false, features = ["simd", "indra", "coreml"] }

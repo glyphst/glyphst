@@ -1,7 +1,7 @@
 //! Scripted runs for unattended checks: a zoom, scroll, sidebar and find
 //! benchmark that prints JSON, and in-app screenshots (egui's own capture of this
 //! window), optionally with a search, a selection or a sidebar tab shown.
-//! Both exit when done and neither saves preferences or library history.
+//! Both exit when done and neither saves preferences or reading history.
 
 use std::{
     path::PathBuf,
@@ -238,7 +238,7 @@ impl ReaderApp {
         self.pointer_demo.play();
         let Some(active) = self.active else {
             // Without a document, commands for the app's own tabs (a new
-            // tab, the reading activity) run straight away.
+            // tab, keyboard shortcuts) run straight away.
             if self.tabs.is_empty() {
                 for command in std::mem::take(&mut self.launch_commands) {
                     if let Err(reason) = self.run(command, ctx) {
@@ -246,7 +246,6 @@ impl ReaderApp {
                     }
                 }
             }
-            self.prepare_translation(ctx);
             return false;
         };
         // A command about the translation waits for the one the run starts.
@@ -298,14 +297,6 @@ impl ReaderApp {
     /// are read; returns whether one is still running.
     pub(crate) fn prepare_translation(&mut self, ctx: &egui::Context) -> bool {
         let Some(active) = self.active else {
-            // Asking the library needs no document.
-            if self.launch_demo.as_deref() == Some("library") {
-                let state = self.launch_demo.take().unwrap_or_default();
-                let sources =
-                    crate::app::agent::mention_sources(&self.tabs, self.active, &self.library);
-                self.assistant.open = true;
-                self.assistant.demo(&state, ctx, sources);
-            }
             return false;
         };
         // The assistant in a canned state once the page's text is read.
@@ -692,11 +683,11 @@ impl ReaderApp {
         let captured = shot.image.lock().ok().and_then(|mut image| image.take());
         if let Some(image) = captured {
             let rgba: Vec<u8> = image
-                .pixels
+                .pixels()
                 .iter()
                 .flat_map(|pixel| pixel.to_array())
                 .collect();
-            let [width, height] = image.size;
+            let [width, height] = image.resolution();
             let saved = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
                 .map(|image| image.save(&shot.path));
             match saved {
@@ -902,10 +893,9 @@ fn finish_film(path: &std::path::Path, film: &Film, check: bool) -> bool {
         if let Some(folder) = std::env::var_os("GLYPHST_REVEAL_DUMP") {
             let folder = std::path::PathBuf::from(folder);
             let save = |name: &str, image: &egui::ColorImage| {
-                let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-                if let Some(image) =
-                    image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, rgba)
-                {
+                let rgba: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
+                let [width, height] = image.resolution();
+                if let Some(image) = image::RgbaImage::from_raw(width as u32, height as u32, rgba) {
                     let _ = image.save(folder.join(name));
                 }
             };
@@ -937,12 +927,12 @@ fn finish_film(path: &std::path::Path, film: &Film, check: bool) -> bool {
     let Some(first) = film.moments.first() else {
         return true;
     };
-    let [width, height] = first.size;
+    let [width, height] = first.resolution();
     let (half_width, half_height) = (width as u32 / 2, height as u32 / 2);
     let mut strip = image::RgbaImage::new(half_width * film.moments.len() as u32, half_height);
     for (index, moment) in film.moments.iter().enumerate() {
         let rgba: Vec<u8> = moment
-            .pixels
+            .pixels()
             .iter()
             .flat_map(|pixel| pixel.to_array())
             .collect();
@@ -971,7 +961,7 @@ fn cell_difference(
     expected: &egui::ColorImage,
     cell: egui::Rect,
 ) -> Option<u8> {
-    let [width, height] = image.size;
+    let [width, height] = image.resolution();
     let x0 = (cell.min.x + 1.0).ceil().max(0.0) as usize;
     let y0 = (cell.min.y + 1.0).ceil().max(0.0) as usize;
     let x1 = ((cell.max.x - 1.0).floor().max(0.0) as usize).min(width);
@@ -979,7 +969,10 @@ fn cell_difference(
     let mut worst = 0u8;
     for y in y0..y1 {
         for x in x0..x1 {
-            let (a, b) = (image.pixels[y * width + x], expected.pixels[y * width + x]);
+            let (a, b) = (
+                image.pixels()[y * width + x],
+                expected.pixels()[y * width + x],
+            );
             let difference = a
                 .to_array()
                 .iter()

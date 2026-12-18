@@ -16,8 +16,13 @@ use std::{collections::HashSet, ops::Range};
 
 use bytemuck::{Pod, Zeroable};
 use glyphst_pdf::vector::{
-    LineCap, PagePath, PageRect, PathVerb, StrokeStyle, VectorChunk, VectorDraw, VectorItem,
-    VectorPage,
+    GlyphOutline, LineCap, PagePath, PageRect, PathVerb, StrokeStyle, VectorChunk, VectorDraw,
+    VectorItem, VectorPage,
+};
+
+use crate::{
+    atlas::{GlyphEntry, PreparedAtlas, build_glyph_atlas},
+    cells::{MAX_PATH_CELL_RECORDS, build_cell_index},
 };
 use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex as LyonFillVertex,
@@ -49,6 +54,23 @@ pub const SEGMENT_BUTT_END: u32 = 2;
 /// The record is no segment but the coverage fill [`StrokeSegment::path`],
 /// drawn in its place in paint order.
 pub const SEGMENT_FILL: u32 = 4;
+/// The record is a glyph quad sampled from the page's raster atlas at
+/// [`StrokeSegment::path`]; `p0` and `p1` hold the transformed outline bounds
+/// corners (preserving negative scale) for `(u, v) = (0, 0)` and `(1, 1)`.
+pub const SEGMENT_GLYPH: u32 = 8;
+/// Bottom 4 bits of [`StrokeSegment::flags`] hold primitive kind/cap flags;
+/// the upper 28 bits hold the active [`ClipNode`] index (or [`NO_CLIP`]).
+pub const SEGMENT_FLAG_MASK: u32 = 0xF;
+pub const CLIP_SHIFT: u32 = 4;
+/// Sentinel analytic clip node meaning "no active analytic clip" (28-bit max).
+pub const NO_CLIP: u32 = 0x0FFF_FFFF;
+/// [`ClipNode::flags`] bit indicating an axis-aligned rectangle fast path.
+pub const CLIP_RECT: u32 = 1;
+/// [`CoveragePath::even_odd`] bit 0: even-odd fill rule (otherwise nonzero).
+pub const PATH_FLAG_EVEN_ODD: u32 = 1;
+/// [`CoveragePath::even_odd`] bit 1: `bands[0]` indexes the 2D cell header in
+/// [`PreparedLevel::cell_data`] instead of horizontal bands.
+pub const PATH_FLAG_CELLS: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -74,14 +96,40 @@ pub struct StrokeSegment {
 }
 
 impl StrokeSegment {
-    /// The record drawing coverage fill `path`.
-    fn fill(path: u32) -> Self {
+    /// The record drawing coverage fill `path` under `clip_node`.
+    fn fill(path: u32, clip_node: u32) -> Self {
         Self {
-            flags: SEGMENT_FILL,
+            flags: SEGMENT_FILL | (clip_node << CLIP_SHIFT),
             path,
             ..Self::zeroed()
         }
     }
+
+    /// The record drawing atlas glyph `entry` across `p0..p1` in page space
+    /// under `clip_node`.
+    fn glyph(p0: [f32; 2], p1: [f32; 2], color: [u8; 4], entry: u32, clip_node: u32) -> Self {
+        Self {
+            p0,
+            p1,
+            half_width: 0.0,
+            color,
+            flags: SEGMENT_GLYPH | (clip_node << CLIP_SHIFT),
+            path: entry,
+        }
+    }
+}
+
+/// Parent-linked analytic clip node evaluated per pixel on a 4×4 sample grid.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ClipNode {
+    /// Index of the enclosing [`ClipNode`], or [`NO_CLIP`] at the root.
+    pub parent: u32,
+    /// Index into [`PreparedLevel::coverage_paths`].
+    pub path: u32,
+    /// [`CLIP_RECT`] for an axis-aligned rectangle AABB fast path, else `0`.
+    pub flags: u32,
+    pub _padding: u32,
 }
 
 /// A fill drawn as one quad whose pixels average the path's winding over
@@ -112,7 +160,10 @@ enum Coverage {
     Path(u32),
     /// It encloses nothing.
     Empty,
-    /// Too dense or sparse for coverage: tessellate it.
+    /// Large and sparse (`box_area`): eligible for contour splitting before
+    /// tessellating.
+    Sparse(f64),
+    /// Too dense for coverage (or over budget): tessellate it.
     Tessellate,
 }
 
@@ -137,6 +188,9 @@ const MAX_BAND_SEGMENTS: usize = 32;
 /// their bounds are tessellated instead.
 const SPARSE_MIN_SIDE: f32 = 20.0;
 const SPARSE_SHARE: f64 = 0.2;
+/// A sparse compound-fill split is kept only when its summed group bounds are
+/// strictly smaller than this fraction of the original bounding-box area.
+const SPARSE_SPLIT_MAX_AREA: f64 = 0.6;
 /// Coverage data a level keeps under one storage binding (wgpu's default
 /// limit is 128 MiB); later fills are tessellated.
 const MAX_COVERAGE_BYTES: usize = 64 << 20;
@@ -165,6 +219,11 @@ pub struct Batch {
     pub clip: Option<PageRect>,
     /// Stencil clip depth: content draws where the stencil equals it.
     pub depth: u32,
+    /// Active analytic [`ClipNode`] for [`BatchKind::Fills`],
+    /// [`BatchKind::Raster`], and [`BatchKind::Image`]; [`NO_CLIP`] when none
+    /// (and always [`NO_CLIP`] on [`BatchKind::Vectors`], which encodes it per
+    /// segment).
+    pub clip_node: u32,
     /// Consecutive sub-ranges of a fill or stroke batch with their page
     /// bounds, so off-screen work can be skipped without changing order.
     pub chunks: Vec<Chunk>,
@@ -195,6 +254,10 @@ pub struct PreparedPage {
     pub raster_layers: Vec<RasterLayerSource>,
     /// Images at their own resolution, shared by every level.
     pub images: Vec<PreparedImage>,
+    /// Per-page mipmapped `R8Unorm` glyph raster atlas, shared by coarse levels.
+    pub glyph_atlas: Option<PreparedAtlas>,
+    /// Packed tile UV entries indexed by [`SEGMENT_GLYPH`] records.
+    pub glyph_entries: Vec<GlyphEntry>,
 }
 
 /// An image to draw as a textured quad; see [`VectorItem::Image`].
@@ -220,7 +283,7 @@ impl PreparedImage {
 }
 
 /// Page geometry at one level of detail.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PreparedLevel {
     /// Largest device pixels per page point this level serves.
     pub max_scale: f32,
@@ -234,10 +297,46 @@ pub struct PreparedLevel {
     pub bands: Vec<[u32; 2]>,
     /// Indices into `coverage_segments`.
     pub band_entries: Vec<u32>,
+    /// Parent-linked analytic clip chain nodes.
+    pub clip_nodes: Vec<ClipNode>,
+    /// Packed 2D cell-index headers, grids, cells, and closure pairs.
+    pub cell_data: Vec<[u32; 4]>,
     pub batches: Vec<Batch>,
     pub failed_fills: usize,
-    /// Stencil depth while building batches.
+    /// Stencil depth while building batches (only fallback stencil clips).
     depth: u32,
+    /// Topmost active analytic [`ClipNode`], or [`NO_CLIP`].
+    active_clip: u32,
+    /// Lowest scale this level is expected to serve (for AA-disjoint sparse
+    /// contour splits); `0.0` disables splitting.
+    min_split_scale: f32,
+    /// Whether this level emitted split sparse compound fills (prevents
+    /// dropping the next coarser level).
+    did_sparse_split: bool,
+}
+
+impl Default for PreparedLevel {
+    fn default() -> Self {
+        Self {
+            max_scale: 0.0,
+            tolerance: 0.0,
+            fill_vertices: Vec::new(),
+            fill_indices: Vec::new(),
+            segments: Vec::new(),
+            coverage_paths: Vec::new(),
+            coverage_segments: Vec::new(),
+            bands: Vec::new(),
+            band_entries: Vec::new(),
+            clip_nodes: Vec::new(),
+            cell_data: Vec::new(),
+            batches: Vec::new(),
+            failed_fills: 0,
+            depth: 0,
+            active_clip: NO_CLIP,
+            min_split_scale: 0.0,
+            did_sparse_split: false,
+        }
+    }
 }
 
 impl PreparedPage {
@@ -272,16 +371,43 @@ impl PreparedPage {
                 _ => None,
             })
             .collect();
+        let (glyph_atlas, glyph_entries, atlas_map) = build_glyph_atlas(&page.glyphs);
+        let glyph_table = GlyphTable {
+            outlines: &page.glyphs,
+            entries: &glyph_entries,
+            atlas_map: &atlas_map,
+        };
         // Levels are independent; build them in parallel, finest first.
         let built: Vec<PreparedLevel> = std::thread::scope(|scope| {
-            let handles: Vec<_> = std::iter::once(None)
-                .chain(LOD_MAX_SCALES.iter().rev().copied().map(Some))
-                .map(|max_scale| {
+            let specs: Vec<(f32, Option<f32>)> =
+                std::iter::once((*LOD_MAX_SCALES.last().unwrap(), None))
+                    .chain((0..LOD_MAX_SCALES.len()).rev().map(|index| {
+                        let min_scale = if index == 0 {
+                            0.0
+                        } else {
+                            LOD_MAX_SCALES[index - 1]
+                        };
+                        (min_scale, Some(LOD_MAX_SCALES[index]))
+                    }))
+                    .collect();
+            let handles: Vec<_> = specs
+                .into_iter()
+                .map(|(min_scale, max_scale)| {
                     scope.spawn(move || match max_scale {
-                        Some(max_scale) => {
-                            PreparedLevel::new(&page.draws, max_scale, LOD_ERROR_PX / max_scale)
-                        }
-                        None => PreparedLevel::new(&page.draws, f32::INFINITY, FLATTEN_TOLERANCE),
+                        Some(max_scale) => PreparedLevel::new(
+                            &page.draws,
+                            glyph_table,
+                            max_scale,
+                            min_scale,
+                            LOD_ERROR_PX / max_scale,
+                        ),
+                        None => PreparedLevel::new(
+                            &page.draws,
+                            glyph_table,
+                            f32::INFINITY,
+                            min_scale,
+                            FLATTEN_TOLERANCE,
+                        ),
                     })
                 })
                 .collect();
@@ -291,13 +417,15 @@ impl PreparedPage {
                 .collect()
         });
         // A level that saves little over the next finer one is dropped; the
-        // finer level then serves its scales.
+        // finer level then serves its scales (unless it split sparse fills
+        // assuming a narrower scale floor).
         let mut levels: Vec<PreparedLevel> = Vec::new();
         for level in built {
-            let saves_enough = levels.last().is_none_or(|finer| {
-                level.primitives() as f64 <= finer.primitives() as f64 * LOD_MIN_REDUCTION
+            let keep = levels.last().is_none_or(|finer| {
+                finer.did_sparse_split
+                    || level.primitives() as f64 <= finer.primitives() as f64 * LOD_MIN_REDUCTION
             });
-            if saves_enough {
+            if keep {
                 levels.push(level);
             }
         }
@@ -307,6 +435,8 @@ impl PreparedPage {
             levels,
             raster_layers,
             images,
+            glyph_atlas,
+            glyph_entries,
         }
     }
 
@@ -320,13 +450,26 @@ impl PreparedPage {
                 VectorItem::Image { .. } | VectorItem::Raster { .. }
             )
         });
-        let mut level = PreparedLevel::new(vectors, PREVIEW_SCALE, LOD_ERROR_PX / PREVIEW_SCALE);
+        let glyph_table = GlyphTable {
+            outlines: &chunk.glyphs,
+            entries: &[],
+            atlas_map: &[],
+        };
+        let mut level = PreparedLevel::new(
+            vectors,
+            glyph_table,
+            PREVIEW_SCALE,
+            0.0,
+            LOD_ERROR_PX / PREVIEW_SCALE,
+        );
         level.max_scale = f32::INFINITY;
         Self {
             bounds: chunk.bounds,
             levels: vec![level],
             raster_layers: Vec::new(),
             images: Vec::new(),
+            glyph_atlas: None,
+            glyph_entries: Vec::new(),
         }
     }
 
@@ -346,50 +489,59 @@ impl PreparedPage {
     }
 }
 
+/// Shared glyph outlines and optional atlas lookup passed to each LOD build.
+#[derive(Clone, Copy)]
+struct GlyphTable<'a> {
+    outlines: &'a [GlyphOutline],
+    entries: &'a [GlyphEntry],
+    atlas_map: &'a [Option<u32>],
+}
+
+/// Largest level `max_scale` allowed to use the raster glyph atlas; finer
+/// levels render glyphs analytically as coverage fills.
+const GLYPH_ATLAS_MAX_SCALE: f32 = 4.0;
+
 impl PreparedLevel {
     fn new<'a>(
         draws: impl IntoIterator<Item = &'a VectorDraw>,
+        glyphs: GlyphTable<'_>,
         max_scale: f32,
+        min_split_scale: f32,
         tolerance: f32,
     ) -> Self {
         let mut level = Self {
             max_scale,
             tolerance,
+            min_split_scale,
             ..Self::default()
         };
         let mut tessellator = FillTessellator::new();
         let mut polylines = Polylines::default();
+        let mut glyph_path = PagePath::default();
         let mut raster_layer = 0;
         let mut image = 0;
-        // Index ranges and push batches of the clips on the stencil stack.
-        let mut clips: Vec<(Range<u32>, usize)> = Vec::new();
+        enum ActiveClip {
+            Analytic(u32),
+            Stencil(Range<u32>, usize),
+        }
+        let mut clips: Vec<ActiveClip> = Vec::new();
+        let mut stencil_depth = 0u32;
         for draw in draws {
-            level.depth = clips.len() as u32;
+            level.depth = stencil_depth;
             match &draw.item {
                 VectorItem::Fill {
                     path,
                     even_odd,
                     color,
                 } => {
-                    match level.push_coverage(path, *even_odd, *color, &mut polylines) {
-                        Coverage::Path(index) => {
-                            let start = level.segments.len() as u32;
-                            level.segments.push(StrokeSegment::fill(index));
-                            level.push_batch(BatchKind::Vectors(start..start + 1), draw.clip);
-                            continue;
-                        }
-                        Coverage::Empty => continue,
-                        Coverage::Tessellate => {}
-                    }
-                    let start = level.fill_indices.len() as u32;
-                    if level
-                        .tessellate_fill(&mut tessellator, path, *even_odd, *color)
-                        .is_err()
-                    {
-                        level.failed_fills += 1;
-                    }
-                    let end = level.fill_indices.len() as u32;
-                    level.push_batch(BatchKind::Fills(start..end), draw.clip);
+                    level.push_fill(
+                        path,
+                        *even_odd,
+                        *color,
+                        draw.clip,
+                        &mut tessellator,
+                        &mut polylines,
+                    );
                 }
                 VectorItem::Stroke { path, style, color } => {
                     let start = level.segments.len() as u32;
@@ -408,6 +560,7 @@ impl PreparedLevel {
                         kind: BatchKind::Raster(raster_layer),
                         clip: draw.clip,
                         depth: level.depth,
+                        clip_node: level.active_clip,
                         chunks: Vec::new(),
                     });
                     raster_layer += 1;
@@ -417,30 +570,41 @@ impl PreparedLevel {
                         kind: BatchKind::Image(image),
                         clip: draw.clip,
                         depth: level.depth,
+                        clip_node: level.active_clip,
                         chunks: Vec::new(),
                     });
                     image += 1;
                 }
                 VectorItem::ClipPush { path, even_odd } => {
-                    let start = level.fill_indices.len() as u32;
-                    if level
-                        .tessellate_fill(&mut tessellator, path, *even_odd, [0; 4])
-                        .is_err()
-                    {
-                        level.failed_fills += 1;
+                    if let Some(node) = level.push_analytic_clip(path, *even_odd, &mut polylines) {
+                        level.active_clip = node;
+                        clips.push(ActiveClip::Analytic(node));
+                    } else {
+                        let start = level.fill_indices.len() as u32;
+                        if level
+                            .tessellate_fill(&mut tessellator, path, *even_odd, [0; 4])
+                            .is_err()
+                        {
+                            level.failed_fills += 1;
+                        }
+                        let range = start..level.fill_indices.len() as u32;
+                        stencil_depth += 1;
+                        clips.push(ActiveClip::Stencil(range.clone(), level.batches.len()));
+                        level.batches.push(Batch {
+                            // The pop index is filled in when the clip pops.
+                            kind: BatchKind::ClipPush(range, usize::MAX),
+                            clip: draw.clip,
+                            depth: stencil_depth,
+                            clip_node: NO_CLIP,
+                            chunks: Vec::new(),
+                        });
                     }
-                    let range = start..level.fill_indices.len() as u32;
-                    clips.push((range.clone(), level.batches.len()));
-                    level.batches.push(Batch {
-                        // The pop index is filled in when the clip pops.
-                        kind: BatchKind::ClipPush(range, usize::MAX),
-                        clip: draw.clip,
-                        depth: clips.len() as u32,
-                        chunks: Vec::new(),
-                    });
                 }
-                VectorItem::ClipPop => {
-                    if let Some((range, push)) = clips.pop() {
+                VectorItem::ClipPop => match clips.pop() {
+                    Some(ActiveClip::Analytic(node)) => {
+                        level.active_clip = level.clip_nodes[node as usize].parent;
+                    }
+                    Some(ActiveClip::Stencil(range, push)) => {
                         let pop = level.batches.len();
                         if let BatchKind::ClipPush(_, pair) = &mut level.batches[push].kind {
                             *pair = pop;
@@ -448,14 +612,74 @@ impl PreparedLevel {
                         level.batches.push(Batch {
                             kind: BatchKind::ClipPop(range),
                             clip: draw.clip,
-                            depth: clips.len() as u32 + 1,
+                            depth: stencil_depth,
+                            clip_node: NO_CLIP,
                             chunks: Vec::new(),
                         });
+                        stencil_depth -= 1;
                     }
+                    None => {}
+                },
+                VectorItem::Glyph {
+                    glyph,
+                    transform,
+                    color,
+                } => {
+                    let Some(outline) = glyphs.outlines.get(*glyph as usize) else {
+                        continue;
+                    };
+                    let [a, b, c, d, e, f] = *transform;
+                    let upright = b.abs() <= 1e-4 && c.abs() <= 1e-4;
+                    if max_scale <= GLYPH_ATLAS_MAX_SCALE
+                        && upright
+                        && let Some(&Some(entry_index)) = glyphs.atlas_map.get(*glyph as usize)
+                    {
+                        let [min_x, min_y, max_x, max_y] = outline.bounds;
+                        let p0 = [a * min_x + e, d * min_y + f];
+                        let p1 = [a * max_x + e, d * max_y + f];
+                        let span_x = (p1[0] - p0[0]).abs();
+                        let span_y = (p1[1] - p0[1]).abs();
+                        let inner = glyphs.entries[entry_index as usize].inner_size;
+                        if span_x > 1e-6
+                            && span_y > 1e-6
+                            && span_x * max_scale <= inner[0]
+                            && span_y * max_scale <= inner[1]
+                        {
+                            let start = level.segments.len() as u32;
+                            level.segments.push(StrokeSegment::glyph(
+                                p0,
+                                p1,
+                                *color,
+                                entry_index,
+                                level.active_clip,
+                            ));
+                            level.push_batch(BatchKind::Vectors(start..start + 1), draw.clip);
+                            continue;
+                        }
+                    }
+                    glyph_path.verbs.clear();
+                    glyph_path.verbs.extend_from_slice(&outline.path.verbs);
+                    glyph_path.points.clear();
+                    glyph_path.points.extend(
+                        outline
+                            .path
+                            .points
+                            .iter()
+                            .map(|&[x, y]| [a * x + c * y + e, b * x + d * y + f]),
+                    );
+                    level.push_fill(
+                        &glyph_path,
+                        false,
+                        *color,
+                        draw.clip,
+                        &mut tessellator,
+                        &mut polylines,
+                    );
                 }
             }
         }
         level.depth = 0;
+        level.active_clip = NO_CLIP;
         level.merge_repeated_marks(max_scale.is_finite().then(|| LOD_ERROR_PX / max_scale));
         for index in 0..level.batches.len() {
             level.batches[index].chunks = level.chunks(&level.batches[index].kind);
@@ -482,9 +706,9 @@ impl PreparedLevel {
             seen.clear();
             let start = kept.len() as u32;
             for segment in &self.segments[range.start as usize..range.end as usize] {
-                // A fill may paint over earlier marks: one after it repeats
-                // none of them.
-                if segment.flags & SEGMENT_FILL != 0 {
+                // A fill or glyph may paint over earlier marks: one after it
+                // repeats none of them.
+                if segment.flags & (SEGMENT_FILL | SEGMENT_GLYPH) != 0 {
                     seen.clear();
                     kept.push(*segment);
                     continue;
@@ -505,7 +729,8 @@ impl PreparedLevel {
                 } else {
                     [quantize(x0), quantize(y0), quantize(x1), quantize(y1)]
                 };
-                if seen.insert((key, segment.color, segment.half_width.to_bits())) {
+                let clip_bits = segment.flags & !SEGMENT_FLAG_MASK;
+                if seen.insert((key, segment.color, segment.half_width.to_bits(), clip_bits)) {
                     kept.push(*segment);
                 }
             }
@@ -518,22 +743,160 @@ impl PreparedLevel {
         self.fill_indices.len() / 3 + self.segments.len() + self.coverage_segments.len()
     }
 
-    /// Adds `path` as a coverage fill, unless it encloses nothing or is
-    /// better tessellated.
-    fn push_coverage(
+    fn clip_flags(&self) -> u32 {
+        self.active_clip << CLIP_SHIFT
+    }
+
+    /// Tries to record `path` as an analytic [`ClipNode`] chained onto
+    /// `self.active_clip`; returns `None` if it cannot fit and must fall back
+    /// to stencil clipping.
+    fn push_analytic_clip(
+        &mut self,
+        path: &PagePath,
+        even_odd: bool,
+        polylines: &mut Polylines,
+    ) -> Option<u32> {
+        if self.clip_nodes.len() >= NO_CLIP as usize {
+            return None;
+        }
+        flatten(path, self.tolerance, polylines);
+        let contours: &[Polyline] = polylines.iter().as_slice();
+        let all: Vec<usize> = (0..contours.len())
+            .filter(|&i| contours[i].points.len() >= 2)
+            .collect();
+        if let Some(rect) = axis_aligned_rect(contours, &all) {
+            return self.push_rect_clip_node(rect);
+        }
+        match self.push_coverage_contours_inner(contours, &all, even_odd, [0; 4], true) {
+            Coverage::Path(path_index) => self.push_clip_node(path_index, 0),
+            // An empty/degenerate clip rejects every fragment.
+            Coverage::Empty => self.push_rect_clip_node([0.0, 0.0, 0.0, 0.0]),
+            Coverage::Sparse(_) | Coverage::Tessellate => None,
+        }
+    }
+
+    fn push_rect_clip_node(&mut self, bounds: PageRect) -> Option<u32> {
+        let path_index = self.coverage_paths.len() as u32;
+        self.coverage_paths.push(CoveragePath {
+            bounds,
+            ..CoveragePath::zeroed()
+        });
+        if let Some(node) = self.push_clip_node(path_index, CLIP_RECT) {
+            Some(node)
+        } else {
+            self.coverage_paths.pop();
+            None
+        }
+    }
+
+    fn push_clip_node(&mut self, path: u32, flags: u32) -> Option<u32> {
+        if self.clip_nodes.len() >= NO_CLIP as usize {
+            return None;
+        }
+        let node = self.clip_nodes.len() as u32;
+        self.clip_nodes.push(ClipNode {
+            parent: self.active_clip,
+            path,
+            flags,
+            _padding: 0,
+        });
+        if self.coverage_bytes() > MAX_COVERAGE_BYTES {
+            self.clip_nodes.pop();
+            return None;
+        }
+        Some(node)
+    }
+
+    fn push_fill(
         &mut self,
         path: &PagePath,
         even_odd: bool,
         color: [u8; 4],
+        clip: Option<PageRect>,
+        tessellator: &mut FillTessellator,
         polylines: &mut Polylines,
-    ) -> Coverage {
+    ) {
         flatten(path, self.tolerance, polylines);
+        let contours: &[Polyline] = polylines.iter().as_slice();
+        let all: Vec<usize> = (0..contours.len())
+            .filter(|&i| contours[i].points.len() >= 2)
+            .collect();
+        match self.push_coverage_contours_inner(contours, &all, even_odd, color, false) {
+            Coverage::Path(index) => {
+                let start = self.segments.len() as u32;
+                self.segments
+                    .push(StrokeSegment::fill(index, self.active_clip));
+                self.push_batch(BatchKind::Vectors(start..start + 1), clip);
+                return;
+            }
+            Coverage::Empty => return,
+            Coverage::Sparse(box_area) if all.len() >= 2 && self.min_split_scale > 0.0 => {
+                let contour_bounds: Vec<PageRect> = all
+                    .iter()
+                    .map(|&i| points_bounds(&contours[i].points))
+                    .collect();
+                let gap = 2.0 / self.min_split_scale;
+                if let Some(groups) = split_sparse_contours(&contour_bounds, gap, box_area) {
+                    self.did_sparse_split = true;
+                    for group in groups {
+                        let indices: Vec<usize> = group.into_iter().map(|i| all[i]).collect();
+                        match self.push_coverage_contours_inner(
+                            contours, &indices, even_odd, color, false,
+                        ) {
+                            Coverage::Path(index) => {
+                                let start = self.segments.len() as u32;
+                                self.segments
+                                    .push(StrokeSegment::fill(index, self.active_clip));
+                                self.push_batch(BatchKind::Vectors(start..start + 1), clip);
+                            }
+                            Coverage::Empty => {}
+                            Coverage::Sparse(_) | Coverage::Tessellate => {
+                                let sub = contours_to_path(contours, &indices);
+                                let start = self.fill_indices.len() as u32;
+                                if self
+                                    .tessellate_fill(tessellator, &sub, even_odd, color)
+                                    .is_err()
+                                {
+                                    self.failed_fills += 1;
+                                }
+                                let end = self.fill_indices.len() as u32;
+                                self.push_batch(BatchKind::Fills(start..end), clip);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            Coverage::Sparse(_) | Coverage::Tessellate => {}
+        }
+        let start = self.fill_indices.len() as u32;
+        if self
+            .tessellate_fill(tessellator, path, even_odd, color)
+            .is_err()
+        {
+            self.failed_fills += 1;
+        }
+        let end = self.fill_indices.len() as u32;
+        self.push_batch(BatchKind::Fills(start..end), clip);
+    }
+
+    /// Adds the indexed flattened contours as a coverage fill (or analytic clip
+    /// when `allow_sparse` is true), unless they enclose nothing or are better
+    /// split/tessellated.
+    fn push_coverage_contours_inner(
+        &mut self,
+        contours: &[Polyline],
+        indices: &[usize],
+        even_odd: bool,
+        color: [u8; 4],
+        allow_sparse: bool,
+    ) -> Coverage {
         let first = self.coverage_segments.len();
         let mut bounds: Option<PageRect> = None;
         let mut area = 0.0f64;
         let mut edges = Vec::new();
-        for polyline in polylines.iter() {
-            let points = &polyline.points;
+        for &contour_index in indices {
+            let points = &contours[contour_index].points;
             if points.len() < 2 {
                 continue;
             }
@@ -573,35 +936,56 @@ impl PreparedLevel {
         }
         // A large fill covering little of its bounds (a long diagonal
         // wall) would shade mostly empty pixels of its quad.
-        let box_area = f64::from(bounds[2] - bounds[0]) * f64::from(bounds[3] - bounds[1]);
-        let large = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) > SPARSE_MIN_SIDE;
-        if large && area.abs() < box_area * SPARSE_SHARE {
-            self.coverage_segments.truncate(first);
-            return Coverage::Tessellate;
+        if !allow_sparse {
+            let box_area = f64::from(bounds[2] - bounds[0]) * f64::from(bounds[3] - bounds[1]);
+            let large = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) > SPARSE_MIN_SIDE;
+            if large && area.abs() < box_area * SPARSE_SHARE {
+                self.coverage_segments.truncate(first);
+                return Coverage::Sparse(box_area);
+            }
         }
-        let bands = if count > BANDED_SEGMENTS {
-            match band(&self.coverage_segments[first..], first as u32, bounds) {
-                Some(bands) => bands,
-                None => {
+        let cell_data_start = self.cell_data.len();
+        let band_start = self.bands.len() as u32;
+        let band_entries_start = self.band_entries.len();
+        let mut path_flags = if even_odd { PATH_FLAG_EVEN_ODD } else { 0 };
+        let path_bands = if count > BANDED_SEGMENTS {
+            if let Some(bands) = band(&self.coverage_segments[first..], first as u32, bounds) {
+                for entries in &bands {
+                    self.bands
+                        .push([self.band_entries.len() as u32, entries.len() as u32]);
+                    self.band_entries.extend_from_slice(entries);
+                }
+                [band_start, bands.len() as u32]
+            } else {
+                // Dense unbandable path: fall back to a compact 2D cell index
+                // before tessellating so edges stay analytically antialiased.
+                let seg_room = MAX_COVERAGE_BYTES
+                    .saturating_sub(size_of_val(self.coverage_segments.as_slice()))
+                    / size_of::<CoverageSegment>();
+                let cell_room = MAX_COVERAGE_BYTES
+                    .saturating_sub(size_of_val(self.cell_data.as_slice()))
+                    / size_of::<[u32; 4]>();
+                let max_records = seg_room.min(cell_room).min(MAX_PATH_CELL_RECORDS);
+                if let Some(built) =
+                    build_cell_index(&self.coverage_segments[first..], bounds, max_records)
+                {
+                    let header = built.write_into(&mut self.coverage_segments, &mut self.cell_data);
+                    path_flags |= PATH_FLAG_CELLS;
+                    [header, 0]
+                } else {
                     self.coverage_segments.truncate(first);
                     return Coverage::Tessellate;
                 }
             }
         } else {
-            Vec::new()
+            [0, 0]
         };
-        let band_start = self.bands.len() as u32;
-        for entries in &bands {
-            self.bands
-                .push([self.band_entries.len() as u32, entries.len() as u32]);
-            self.band_entries.extend_from_slice(entries);
-        }
         self.coverage_paths.push(CoveragePath {
             bounds,
             segments: [first as u32, count as u32],
-            bands: [band_start, bands.len() as u32],
+            bands: path_bands,
             color,
-            even_odd: u32::from(even_odd),
+            even_odd: path_flags,
             area: area as f32,
             _padding: 0,
         });
@@ -609,8 +993,8 @@ impl PreparedLevel {
             self.coverage_paths.pop();
             self.coverage_segments.truncate(first);
             self.bands.truncate(band_start as usize);
-            let entries = self.bands.last().map_or(0, |[start, count]| start + count);
-            self.band_entries.truncate(entries as usize);
+            self.band_entries.truncate(band_entries_start);
+            self.cell_data.truncate(cell_data_start);
             return Coverage::Tessellate;
         }
         Coverage::Path(self.coverage_paths.len() as u32 - 1)
@@ -619,7 +1003,10 @@ impl PreparedLevel {
     fn coverage_bytes(&self) -> usize {
         size_of_val(self.coverage_paths.as_slice())
             .max(size_of_val(self.coverage_segments.as_slice()))
+            .max(size_of_val(self.bands.as_slice()))
             .max(size_of_val(self.band_entries.as_slice()))
+            .max(size_of_val(self.clip_nodes.as_slice()))
+            .max(size_of_val(self.cell_data.as_slice()))
     }
 
     fn chunks(&self, kind: &BatchKind) -> Vec<Chunk> {
@@ -699,9 +1086,14 @@ impl PreparedLevel {
         if empty {
             return;
         }
+        let batch_clip_node = match &kind {
+            BatchKind::Fills(_) | BatchKind::Raster(_) | BatchKind::Image(_) => self.active_clip,
+            BatchKind::Vectors(_) | BatchKind::ClipPush(..) | BatchKind::ClipPop(_) => NO_CLIP,
+        };
         if let Some(last) = self.batches.last_mut()
             && last.clip == clip
             && last.depth == self.depth
+            && last.clip_node == batch_clip_node
         {
             match (&mut last.kind, &kind) {
                 (BatchKind::Fills(previous), BatchKind::Fills(next))
@@ -718,6 +1110,7 @@ impl PreparedLevel {
             kind,
             clip,
             depth: self.depth,
+            clip_node: batch_clip_node,
             chunks: Vec::new(),
         });
     }
@@ -764,8 +1157,9 @@ impl PreparedLevel {
                 if points.len() > 1 && next == points[index] {
                     continue;
                 }
+                let flags = self.clip_flags();
                 self.segments
-                    .push(segment(points[index], next, half_width, color, 0));
+                    .push(segment(points[index], next, half_width, color, flags));
             }
         } else {
             self.push_open(
@@ -792,17 +1186,19 @@ impl PreparedLevel {
         if rest.is_empty() {
             // A zero-length subpath draws only its caps.
             if start_cap == LineCap::Round {
+                let flags = self.clip_flags();
                 self.segments
-                    .push(segment(first, first, half_width, color, 0));
+                    .push(segment(first, first, half_width, color, flags));
             }
             return;
         }
         let start = self.segments.len();
+        let flags = self.clip_flags();
         let mut previous = first;
         for &point in rest {
             if point != previous {
                 self.segments
-                    .push(segment(previous, point, half_width, color, 0));
+                    .push(segment(previous, point, half_width, color, flags));
             }
             previous = point;
         }
@@ -813,6 +1209,111 @@ impl PreparedLevel {
         apply_cap(&mut self.segments[start], start_cap, true);
         apply_cap(&mut self.segments[end - 1], end_cap, false);
     }
+}
+
+/// Partitions contour bounding boxes into groups separated by strictly more
+/// than `gap` along either X or Y so their antialiasing footprints cannot
+/// overlap (keeping touching, overlapping, and nested hole contours together).
+/// Returns the better partition when it produces at least two groups whose
+/// summed bounding-box area is less than `SPARSE_SPLIT_MAX_AREA * total_area`.
+fn split_sparse_contours(
+    bounds: &[PageRect],
+    gap: f32,
+    total_area: f64,
+) -> Option<Vec<Vec<usize>>> {
+    if bounds.len() < 2
+        || !gap.is_finite()
+        || gap < 0.0
+        || !total_area.is_finite()
+        || total_area <= 0.0
+    {
+        return None;
+    }
+    let sweep = |axis: usize| -> Option<(f64, Vec<Vec<usize>>)> {
+        let mut order: Vec<usize> = (0..bounds.len()).collect();
+        order.sort_by(|&a, &b| bounds[a][axis].total_cmp(&bounds[b][axis]));
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_rect = bounds[order[0]];
+        let mut current = vec![order[0]];
+        let mut sum_area = 0.0f64;
+        for &index in &order[1..] {
+            let rect = bounds[index];
+            if rect[axis] > group_rect[axis + 2] + gap {
+                sum_area += f64::from(group_rect[2] - group_rect[0])
+                    * f64::from(group_rect[3] - group_rect[1]);
+                groups.push(std::mem::take(&mut current));
+                group_rect = rect;
+            } else {
+                group_rect = union(group_rect, rect);
+            }
+            current.push(index);
+        }
+        sum_area +=
+            f64::from(group_rect[2] - group_rect[0]) * f64::from(group_rect[3] - group_rect[1]);
+        groups.push(current);
+        (groups.len() >= 2 && sum_area < total_area * SPARSE_SPLIT_MAX_AREA)
+            .then_some((sum_area, groups))
+    };
+    match (sweep(0), sweep(1)) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x.1 } else { y.1 }),
+        (Some(x), None) => Some(x.1),
+        (None, Some(y)) => Some(y.1),
+        (None, None) => None,
+    }
+}
+
+fn axis_aligned_rect(contours: &[Polyline], indices: &[usize]) -> Option<PageRect> {
+    if indices.len() != 1 {
+        return None;
+    }
+    let pts = &contours[indices[0]].points;
+    let len = if pts.len() == 5 && pts[0] == pts[4] {
+        4
+    } else {
+        pts.len()
+    };
+    if len != 4 {
+        return None;
+    }
+    let aligned = (0..4).all(|i| {
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        (a[0] - b[0]).abs() < 1e-4 || (a[1] - b[1]).abs() < 1e-4
+    });
+    if !aligned {
+        return None;
+    }
+    let bounds = points_bounds(&pts[..4]);
+    let area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
+    (area > 0.0).then_some(bounds)
+}
+
+fn points_bounds(points: &[[f32; 2]]) -> PageRect {
+    let mut rect = [points[0][0], points[0][1], points[0][0], points[0][1]];
+    for &[x, y] in &points[1..] {
+        rect[0] = rect[0].min(x);
+        rect[1] = rect[1].min(y);
+        rect[2] = rect[2].max(x);
+        rect[3] = rect[3].max(y);
+    }
+    rect
+}
+
+fn contours_to_path(contours: &[Polyline], indices: &[usize]) -> PagePath {
+    let mut path = PagePath::default();
+    for &index in indices {
+        let points = &contours[index].points;
+        if let Some((&first, rest)) = points.split_first() {
+            path.verbs.push(PathVerb::MoveTo);
+            path.points.push(first);
+            for &point in rest {
+                path.verbs.push(PathVerb::LineTo);
+                path.points.push(point);
+            }
+            path.verbs.push(PathVerb::Close);
+        }
+    }
+    path
 }
 
 /// Splits a fill's edges (indices from `first`) into horizontal bands of
@@ -895,6 +1396,9 @@ pub fn coverage_work(page: &VectorPage, level: &PreparedLevel, scale: f32) -> Co
     let (mut edges, mut curved_edges) = (0usize, 0usize);
     for (index, path) in level.coverage_paths.iter().enumerate() {
         let [first, count] = path.segments.map(|value| value as usize);
+        if count == 0 {
+            continue;
+        }
         let own = &level.coverage_segments[first..][..count];
         let curves = curved.get(index).copied().unwrap_or(count);
         edges += count;
@@ -1135,15 +1639,15 @@ fn apply_cap(segment: &mut StrokeSegment, cap: LineCap, start: bool) {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Polyline {
-    points: Vec<[f32; 2]>,
-    closed: bool,
+pub(crate) struct Polyline {
+    pub(crate) points: Vec<[f32; 2]>,
+    pub(crate) closed: bool,
 }
 
 /// Flattened polylines of one path at a time. Their point buffers are kept
 /// for the next path, so preparing millions of paths allocates few.
 #[derive(Debug, Default)]
-struct Polylines {
+pub(crate) struct Polylines {
     lines: Vec<Polyline>,
     len: usize,
     /// The polyline being built, kept with its buffer between paths.
@@ -1183,7 +1687,7 @@ impl std::ops::DerefMut for Polylines {
     }
 }
 
-fn flatten(path: &PagePath, tolerance: f32, out: &mut Polylines) {
+pub(crate) fn flatten(path: &PagePath, tolerance: f32, out: &mut Polylines) {
     out.clear();
     let mut points = path.points.iter().copied();
     let mut current = std::mem::take(&mut out.spare);
@@ -1522,8 +2026,12 @@ mod tests {
         );
         assert_eq!(page.segments.len(), 2);
         assert_eq!(page.segments[0].p0, [-1.0, 0.0]);
-        assert_eq!(page.segments[0].flags, SEGMENT_BUTT_START);
-        assert_eq!(page.segments[1].flags, SEGMENT_BUTT_END);
+        assert_eq!(
+            page.segments[0].flags & SEGMENT_FLAG_MASK,
+            SEGMENT_BUTT_START
+        );
+        assert_eq!(page.segments[0].flags >> CLIP_SHIFT, NO_CLIP);
+        assert_eq!(page.segments[1].flags & SEGMENT_FLAG_MASK, SEGMENT_BUTT_END);
     }
 
     #[test]
@@ -1786,8 +2294,8 @@ mod tests {
     }
 
     #[test]
-    fn fills_too_dense_for_bands_are_tessellated() {
-        // A comb of 200 teeth: every band would hold 400 edges.
+    fn fills_too_dense_for_bands_use_cell_index() {
+        // A comb of 200 teeth: every horizontal band would hold 400 edges.
         let mut points = Vec::new();
         for tooth in 0..200 {
             let x = tooth as f32 * 2.0;
@@ -1795,10 +2303,11 @@ mod tests {
         }
         let prepared = PreparedPage::new(&fill(polygon(&points)));
         let level = prepared.exact();
-        assert!(level.coverage_paths.is_empty());
-        assert!(level.coverage_segments.is_empty());
-        assert!(!level.fill_indices.is_empty());
-        assert!(matches!(level.batches[0].kind, BatchKind::Fills(_)));
+        assert_eq!(level.coverage_paths.len(), 1);
+        assert_ne!(level.coverage_paths[0].even_odd & PATH_FLAG_CELLS, 0);
+        assert!(!level.cell_data.is_empty());
+        assert!(level.fill_indices.is_empty());
+        assert!(matches!(level.batches[0].kind, BatchKind::Vectors(_)));
     }
 
     #[test]
@@ -1938,5 +2447,109 @@ mod tests {
             .collect();
         assert_eq!(sizes, [[2, 1], [1, 1]]);
         assert!(mip_chain(&[0; 4], [1, 1]).is_empty());
+    }
+
+    #[test]
+    fn sparse_contour_split_separates_distant_shapes_and_keeps_holes_together() {
+        // Two distant rects plus a nested hole inside the second.
+        let bounds = [
+            [0.0, 0.0, 4.0, 4.0],
+            [100.0, 80.0, 106.0, 86.0],
+            [102.0, 82.0, 104.0, 84.0],
+        ];
+        let total = 106.0 * 86.0;
+        let groups = split_sparse_contours(&bounds, 2.0, total).expect("should split");
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().any(|g| g == &[0]));
+        assert!(groups.iter().any(|g| {
+            let mut sorted = g.clone();
+            sorted.sort();
+            sorted == [1, 2]
+        }));
+        // Overlapping AA footprints at huge gap stay unsplit.
+        assert!(split_sparse_contours(&bounds, 200.0, total).is_none());
+        // Single-contour / diagonal-like path stays unsplit.
+        assert!(split_sparse_contours(&[[0.0, 0.0, 100.0, 100.0]], 1.0, 10_000.0).is_none());
+        // Touching bounds stay together.
+        assert!(
+            split_sparse_contours(&[[0.0, 0.0, 5.0, 5.0], [5.0, 0.0, 10.0, 5.0]], 0.5, 50.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn glyph_uses_atlas_when_upright_and_analytic_when_zoomed_or_rotated() {
+        let outline = GlyphOutline {
+            path: polygon(&[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]),
+            bounds: [0.0, 0.0, 0.5, 1.0],
+        };
+        let page = VectorPage {
+            bounds: [0.0, 0.0, 200.0, 200.0],
+            glyphs: vec![outline],
+            draws: vec![
+                VectorDraw {
+                    item: VectorItem::Glyph {
+                        glyph: 0,
+                        transform: [10.0, 0.0, 0.0, -10.0, 20.0, 40.0],
+                        color: [0, 0, 0, 255],
+                    },
+                    clip: None,
+                },
+                VectorDraw {
+                    item: VectorItem::Glyph {
+                        glyph: 0,
+                        transform: [0.0, 10.0, -10.0, 0.0, 60.0, 40.0],
+                        color: [0, 0, 0, 255],
+                    },
+                    clip: None,
+                },
+            ],
+            ..VectorPage::default()
+        };
+        let prepared = PreparedPage::new(&page);
+        assert!(prepared.glyph_atlas.is_some());
+        let max_scales: Vec<f32> = prepared.levels.iter().map(|l| l.max_scale).collect();
+        let coarse = &prepared.levels[PreparedPage::level_for_scale(&max_scales, 2.0)];
+        assert_eq!(coarse.segments.len(), 2);
+        assert_ne!(coarse.segments[0].flags & SEGMENT_GLYPH, 0);
+        assert_eq!(coarse.segments[0].p0, [20.0, 40.0]);
+        assert_eq!(coarse.segments[0].p1, [25.0, 30.0]);
+        assert_ne!(coarse.segments[1].flags & SEGMENT_FILL, 0);
+        let exact = prepared.exact();
+        assert!(exact.segments.iter().all(|s| s.flags & SEGMENT_GLYPH == 0));
+    }
+
+    #[test]
+    fn analytic_clips_merge_vector_batches_and_keep_distinct_clipped_marks() {
+        let tri = |dx: f32| polygon(&[[dx, 0.0], [dx + 10.0, 0.0], [dx + 5.0, 10.0]]);
+        let draws = [
+            VectorItem::ClipPush {
+                path: tri(0.0),
+                even_odd: false,
+            },
+            line(2.0),
+            VectorItem::ClipPop,
+            VectorItem::ClipPush {
+                path: tri(5.0),
+                even_odd: false,
+            },
+            line(2.0),
+            VectorItem::ClipPop,
+        ]
+        .into_iter()
+        .map(|item| VectorDraw { item, clip: None })
+        .collect();
+        let prepared = PreparedPage::new(&VectorPage {
+            draws,
+            ..VectorPage::default()
+        });
+        let level = prepared.exact();
+        assert_eq!(level.clip_nodes.len(), 2);
+        assert_eq!(level.batches.len(), 1);
+        assert_eq!(level.batches[0].kind, BatchKind::Vectors(0..2));
+        assert_ne!(
+            level.segments[0].flags >> CLIP_SHIFT,
+            level.segments[1].flags >> CLIP_SHIFT
+        );
     }
 }

@@ -5,9 +5,8 @@
 <h1 align="center">Glyphst Reader</h1>
 
 <p align="center">
-  A PDF and EPUB reader that draws every page from its vectors on the GPU.<br>
-  Zoom glides and text stays sharp; translation, an assistant and a library
-  that files itself are one keystroke away.
+  A focused PDF and EPUB reader that draws every page from its vectors on the GPU.<br>
+  Zoom glides and text stays sharp; translation and an assistant are one keystroke away.
 </p>
 
 <p align="center">
@@ -40,12 +39,9 @@
   figure, and get answers that cite their pages. Bring your own model
   (OpenAI, Anthropic, DeepSeek or any compatible API) or agent (Claude Code,
   Codex, Pi or any ACP agent).
-- **A library that files itself.** Folders, collections and tags, search by
-  words or by meaning across every document, and suggested collections and
-  related papers. The library lives on your computer.
 - **Made for long reads.** Tabs and split panes, a ctrl+tab book switcher,
-  outline, bookmarks, highlights and notes, two-page spreads, rotation, a page
-  overview and back and forward through links.
+  recent files, outline, bookmarks, highlights and notes, two-page spreads,
+  rotation, a page overview and back and forward through links.
 - **Present from it.** Full screen with a pen, highlighter, laser and timer.
 - **Read from the couch.** A gamepad mode with its own home and a reading ring
   on the right stick.
@@ -53,24 +49,11 @@
   for page turns and backgrounds, a transparent window, and every shortcut
   configurable, with a Vim keymap.
 
-<table>
-  <tr>
-    <td width="50%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-side-by-side.webp">
-        <img src="docs/images/light-side-by-side.webp" alt="The Mamba paper side by side: the English original on the left and its Chinese translation on the right, in the same layout.">
-      </picture>
-      <p align="center"><sub>Translation, side by side</sub></p>
-    </td>
-    <td width="50%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-library.webp">
-        <img src="docs/images/light-library.webp" alt="The library: collections and tags on the left, a list of papers in the middle, and the selected paper's summary, tags, suggested collection and related papers on the right.">
-      </picture>
-      <p align="center"><sub>The library</sub></p>
-    </td>
-  </tr>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark-side-by-side.webp">
+  <img src="docs/images/light-side-by-side.webp" alt="The Mamba paper side by side: the English original on the left and its Chinese translation on the right, in the same layout.">
+</picture>
+<p align="center"><sub>Translation, side by side</sub></p>
 
 ## Download
 
@@ -137,7 +120,7 @@ Settings › Apps.
 ## Getting started
 
 Open a document with **Ctrl+O**, by passing its path to the executable, or from
-the library on the home screen. A few keys to start with (**Ctrl** is **⌘** on
+the recent documents list on the home screen. A few keys to start with (**Ctrl** is **⌘** on
 macOS):
 
 | Key | Does |
@@ -157,7 +140,7 @@ the palette switches to the Vim keymap.
 
 Translation and the assistant need a provider: add your key in Settings ›
 Translation or Settings › AI. Fonts for translating into Chinese, Japanese or
-Korean, and the models for local search and OCR, download when first needed;
+Korean, and the models for local OCR, download when first needed;
 Settings › Resources shows and manages them.
 
 ## Contributing

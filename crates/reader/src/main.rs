@@ -1,4 +1,4 @@
-//! Glyphst Reader: GPU vector pages, tabs and split panes, a library home
+//! Glyphst Reader: GPU vector pages, tabs and split panes, recent files
 //! and shader effects for transitions and backgrounds.
 //!
 //! glyphst-reader [documents…] [--background ID] [--book-background N:ID] [--transition ID|random|none] [--reduce-motion] [--switcher-layout fan|carousel|grid|slices] [--zoom Z] [--scroll X,Y]
@@ -7,7 +7,6 @@
 //!     [--translate-fake] [--translate-to LANG] [--translate-reopened] [--cjk-fonts system|none] [--cjk-fonts-download] [--translate-document] [--translate-follow] [--translate-failures CODES] [--translate-kept N] [--translate-selection] [--ai-fake] [--ask TEXT] [--agent claude-code|codex|pi|acp:NAME]
 //!     [--palette QUERY] [--settings appearance|reading|effects|translation|ocr|ai|shortcuts]
 //!     [--bench | --screenshot PATH | --screenshot-turn PATH | --screenshot-switch PATH]
-//! glyphst-reader --eval-search [SET]   measures the library's search and exits
 //!
 //! Mouse: Ctrl+wheel or pinch zooms at the pointer; wheel and drag scroll,
 //! dragging on text selects it (Alt+drag a column), double and triple
@@ -23,7 +22,6 @@
 // Typst worker still use the pipes their parent hands them.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod activity_view;
 mod ai;
 mod ai_bridge;
 mod ai_changes;
@@ -44,38 +42,23 @@ mod doc_text;
 mod document;
 mod document_tab;
 mod effects_page;
-mod eval_search;
 mod fake_providers;
 mod find;
 mod generation;
 mod gpu;
 mod harness;
 mod home;
-mod import;
-mod instance;
 mod keymap_page;
 mod keys;
-mod knowledge;
 mod launcher;
-mod library_demo;
-mod library_dialogs;
-mod library_jobs;
-mod library_search;
-mod library_sync;
-mod library_tab;
-mod library_view;
-mod links;
-mod lookups;
 #[cfg(target_os = "macos")]
 mod macos_open;
-mod meaning;
 mod models;
 mod models_page;
 mod nav;
 mod overview;
 mod pad;
 mod pad_keys;
-mod page_writer;
 mod pages;
 mod palette;
 mod panes;
@@ -85,11 +68,9 @@ mod prefs;
 mod present;
 mod prompts;
 mod quick_ask;
-mod reading_clock;
-mod reading_days;
+mod recent_view;
 mod region;
 mod reveal;
-mod search_tools;
 mod settings_providers;
 mod settings_window;
 mod shell;
@@ -99,11 +80,8 @@ mod text_overlay;
 mod transition;
 mod translation;
 mod user_settings;
-mod vault_blocks;
-mod vault_sync;
 mod wallpaper;
 mod window_blur;
-mod zotero_import;
 
 use std::path::PathBuf;
 
@@ -115,14 +93,13 @@ use harness::{Bench, Harness, Screenshot, ShotKind};
 
 const USAGE: &str = "usage: glyphst-reader [documents…] [--background ID] [--transition ID|none] [--theme system|light|dark] [--zoom Z] [--scroll X,Y] [--window WxH] [--split right|down] [--rotate DEGREES] [--spread] [--overlay ID] [--wallpaper PATH] [--background-params A,B,C,D] [--opacity O] [--colours preset|background|custom] \
                      [--translate-fake] [--translate-to LANG] [--translate-reopened] [--cjk-fonts system|none] [--cjk-fonts-download] [--translate-document] [--translate-follow] [--translate-failures CODES] [--translate-kept N] [--translate-selection] [--ai-fake] [--ask TEXT] [--agent claude-code|codex|pi|acp:NAME] \
-                     [--assistant-demo STATE[:SCRIPT]] [--library-demo all|item|duplicate|merged|review|backfill|folder|identifier|zotero|zotero-done] [--gallery] [--palette QUERY] [--settings appearance|reading|effects|translation|ocr|ai|shortcuts[:GROUP]] [--command ID]… [--select-region PAGE:X0,Y0,X1,Y1] [--pad-demo STEPS] [--pad-family generic|xbox|ps|nintendo|steam] [--gamepad-mode] [--fixed-clock] \
+                     [--assistant-demo STATE[:SCRIPT]] [--gallery] [--palette QUERY] [--settings appearance|reading|effects|translation|ocr|ai|shortcuts[:GROUP]] [--command ID]… [--select-region PAGE:X0,Y0,X1,Y1] [--pad-demo STEPS] [--pad-family generic|xbox|ps|nintendo|steam] [--gamepad-mode] [--fixed-clock] \
                      [--page N] [--find TEXT] [--select-page N] [--select-pages A-B] [--sidebar outline|pages|bookmarks|notes|search] [--font-size PT] \
                      [--bench | --screenshot PATH | --screenshot-turn PATH | --screenshot-switch PATH | --screenshot-close PATH | --screenshot-open PATH | --screenshot-peek PATH | --screenshot-generating PATH | --screenshot-revealing PATH | --screenshot-translating PATH | --screenshot-translating-film PATH | --screenshot-reveal-check PATH | --screenshot-present-tools PATH | --screenshot-slide PATH]";
 
 fn parse_args() -> Result<Launch> {
     let mut launch = Launch {
         files: Vec::new(),
-        urls: Vec::new(),
         harness: None,
         background: None,
         transition: None,
@@ -164,7 +141,6 @@ fn parse_args() -> Result<Launch> {
         settings_group: None,
         shortcuts: false,
         gallery: false,
-        library_demo: None,
         commands: Vec::new(),
         select_region: None,
         pad_demo: None,
@@ -349,16 +325,6 @@ fn parse_args() -> Result<Launch> {
             }
             "--palette" => launch.palette = Some(value()?),
             "--gallery" => launch.gallery = true,
-            "--library-demo" => {
-                let state = value()?;
-                if !crate::library_demo::STATES.contains(&state.as_str()) {
-                    bail!(
-                        "unknown library state {state} ({})",
-                        crate::library_demo::STATES.join(", ")
-                    );
-                }
-                launch.library_demo = Some(state);
-            }
             "--select-region" => {
                 let usage = "--select-region takes PAGE:X0,Y0,X1,Y1 (page points)";
                 let value = value()?;
@@ -451,7 +417,6 @@ fn parse_args() -> Result<Launch> {
                 std::process::exit(0);
             }
             _ if arg.starts_with("--") => bail!("unknown option {arg}\n{USAGE}"),
-            _ if arg.starts_with(links::SCHEME) => launch.urls.push(arg),
             _ => launch
                 .files
                 .push(std::path::absolute(&arg).unwrap_or_else(|_| PathBuf::from(&arg))),
@@ -514,19 +479,7 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--mcp-stdio") {
         return glyphst_agent_host::mcp_stdio::run();
     }
-    // Measuring the library's search runs headless and exits.
-    if std::env::args().nth(1).as_deref() == Some("--eval-search") {
-        return eval_search::run(std::env::args().nth(2).map(PathBuf::from));
-    }
     let launch = parse_args()?;
-    // A link clicked in another app: the running Reader opens it.
-    if launch.harness.is_none() && !launch.urls.is_empty() {
-        match instance::forward(&instance::socket_path(), &launch.urls) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(error) => log::warn!("could not reach the running Reader: {error}"),
-        }
-    }
     // Scripted runs keep no preferences, so they cannot change the user's.
     // They get a file of their own, removed on exit: without a path eframe
     // falls back to a shared default file, and each run would start at the

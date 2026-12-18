@@ -1,66 +1,41 @@
-//! Home (frame 04): the day and a greeting with the week's reading, the
-//! wordmark, a heatmap of the last year's reading, the document to
+//! Home (frame 04): the day and a greeting, the wordmark, the document to
 //! continue, one row of recent documents as their first pages
-//! (`crate::covers`), the library as a table to filter and sort, and at
-//! the right the activity log over a drop zone.
+//! (`crate::covers`), the recent documents table to filter and sort, and a
+//! drop zone to open files.
 
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
-use chrono::{Datelike, Local, TimeZone, Timelike};
+use chrono::{Local, TimeZone, Timelike};
 use egui::{Align2, Rect, Sense, StrokeKind, pos2, vec2};
-use glyphst_library::{ActivityKind, LibraryStore, current_timestamp};
+use glyphst_store::ReaderStore;
 use glyphst_ui::{
-    Tip,
-    button::Button,
-    cover::PageCover,
-    heatmap::{self, Heatmap},
-    key::Key,
-    layout,
-    meter::Meter,
-    motif,
-    pane::{self, Action as PaneAction, Header},
+    Tip, button::Button, cover::PageCover, key::Key, layout, meter::Meter, motif, pane,
     thumb::PageThumb,
 };
 
 use crate::{
     covers::Covers,
     icons,
-    library_view::{LibraryAction, LibraryView, Mode},
-    reading_days::{self, ReadingDays},
+    recent_view::{Mode, RecentAction, RecentView},
     theme::{self, Tokens},
 };
 
 /// A recent document's cover, and the room between covers.
 pub const COVER_WIDTH: f32 = 148.0;
 pub const COVER_GAP: f32 = 16.0;
-/// Room for the numbers beside home's heatmap, and the gap before them.
-const HEAT_STATS: f32 = 140.0;
-const HEAT_GAP: f32 = 24.0;
-/// With fewer months than this beside the numbers, the numbers go under
-/// the map.
-const HEAT_MIN_MONTHS: u32 = 4;
-/// The activity pane's width.
-const ACTIVITY_WIDTH: f32 = 380.0;
 
 pub enum HomeAction {
     Open(PathBuf),
     OpenDialog,
     /// Opens a document with the assistant beside it.
     AskAbout(PathBuf),
-    /// Opens the reading activity tab, at a day.
-    Activity(Option<chrono::NaiveDate>),
-    /// Opens the library tab.
-    Library,
 }
 
 pub struct Home {
-    library: LibraryView,
-    /// The activity pane is shown.
-    activity_hidden: bool,
-    heat: Option<Heat>,
+    recent: RecentView,
     /// The column's rect last frame (for tests of the layout).
     pub(crate) content: Rect,
 }
@@ -68,48 +43,15 @@ pub struct Home {
 impl Default for Home {
     fn default() -> Self {
         Self {
-            library: LibraryView::new("home-library"),
-            activity_hidden: false,
-            heat: None,
+            recent: RecentView::new("home-recent"),
             content: Rect::NOTHING,
         }
     }
 }
 
-/// The heatmap's days, worked out again when a session is added, the day
-/// changes or the map's width does.
-struct Heat {
-    key: (usize, chrono::NaiveDate, u32),
-    /// The months shown: 12 for the year of weeks.
-    months_shown: u32,
-    days: ReadingDays,
-    levels: Vec<Option<u8>>,
-    months: Vec<(usize, &'static str)>,
-    streaks: (usize, usize),
-}
-
-impl Heat {
-    fn new(library: &LibraryStore, today: chrono::NaiveDate, months: u32) -> Self {
-        let sessions = library.reading_sessions();
-        let days = if months >= 12 {
-            ReadingDays::weeks_to(sessions, today, 53)
-        } else {
-            ReadingDays::months_to(sessions, today, months)
-        };
-        Self {
-            key: (sessions.len(), today, months),
-            months_shown: months,
-            levels: days.levels(),
-            months: days.months(),
-            streaks: reading_days::streaks(sessions, today),
-            days,
-        }
-    }
-}
-
-/// What home shows besides the library.
+/// What home shows.
 pub struct HomeContext<'a> {
-    pub library: &'a LibraryStore,
+    pub library: &'a ReaderStore,
     /// Page counts of documents opened before, by path.
     pub page_counts: &'a BTreeMap<String, usize>,
     pub picking: bool,
@@ -123,8 +65,6 @@ pub struct HomeContext<'a> {
 pub struct Doc {
     pub path: PathBuf,
     pub title: String,
-    pub authors: String,
-    year: Option<i32>,
     pub kind: String,
     /// The page last read (from 1) and the page count, when known.
     page: usize,
@@ -156,10 +96,6 @@ impl Doc {
         }
     }
 
-    pub fn page_count(&self) -> Option<usize> {
-        self.pages
-    }
-
     /// `pdf · 15p`.
     pub fn kind_line(&self) -> String {
         match self.pages {
@@ -176,23 +112,10 @@ impl Home {
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, tokens.bg);
         let docs = documents(home.library, home.page_counts);
-        // The activity pane shows while the column keeps its minimum.
-        let show_activity = !self.activity_hidden
-            && full.width() - ACTIVITY_WIDTH >= layout::MIN_COLUMN + 2.0 * layout::GUTTER;
-        let main = if show_activity {
-            full.with_max_x(full.right() - ACTIVITY_WIDTH)
-        } else {
-            full
-        };
-        let mut main_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(main)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
         egui::ScrollArea::vertical()
             .id_salt("home")
             .auto_shrink(false)
-            .show(&mut main_ui, |ui| {
+            .show(ui, |ui| {
                 let (chosen, content) = layout::column(ui, layout::MAX_COLUMN, |ui, column| {
                     self.column(ui, &tokens, &mut home, &docs, column)
                 });
@@ -201,23 +124,6 @@ impl Home {
                     action = chosen;
                 }
             });
-        if show_activity {
-            let rect = full.with_min_x(main.right());
-            let mut pane_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            if let Some(chosen) = self.activity(
-                &mut pane_ui,
-                &tokens,
-                home.library,
-                home.picking,
-                home.open_key.as_deref(),
-            ) {
-                action = Some(chosen);
-            }
-        }
         drop_hint(ui, &tokens, full);
         action
     }
@@ -233,14 +139,10 @@ impl Home {
     ) -> Option<HomeAction> {
         let mut action = None;
         ui.add_space(28.0);
-        greeting(ui, tokens, home.library, docs);
+        greeting(ui, tokens, docs);
         if let Some(error) = home.library.startup_error() {
             ui.add_space(16.0);
             notice(ui, tokens, error);
-        }
-        ui.add_space(20.0);
-        if let Some(chosen) = self.reading(ui, tokens, home.library, docs, column) {
-            action = Some(chosen);
         }
         // The documents come most recently opened first.
         let continuing = docs
@@ -249,7 +151,7 @@ impl Home {
         if let Some(doc) = continuing {
             ui.add_space(24.0);
             let cover = home.covers.get(&doc.path);
-            if let Some(chosen) = continue_card(ui, tokens, home.library, doc, cover, column) {
+            if let Some(chosen) = continue_card(ui, tokens, doc, cover, column) {
                 action = Some(chosen);
             }
         }
@@ -273,145 +175,23 @@ impl Home {
             empty(ui, tokens);
         } else {
             ui.add_space(28.0);
-            match self.library.ui(ui, docs, column, Mode::Home, None) {
-                Some(LibraryAction::Open(path)) => action = Some(HomeAction::Open(path)),
-                Some(LibraryAction::Tab) => action = Some(HomeAction::Library),
-                Some(LibraryAction::OpenDialog) => action = Some(HomeAction::OpenDialog),
-                None => {}
+            if let Some(RecentAction::Open(path)) = self.recent.ui(ui, docs, column, Mode::Home) {
+                action = Some(HomeAction::Open(path));
             }
         }
-        ui.add_space(48.0);
-        action
-    }
-
-    /// The activity log grouped by day, `live`, over the drop zone.
-    fn activity(
-        &mut self,
-        ui: &mut egui::Ui,
-        tokens: &Tokens,
-        library: &LibraryStore,
-        picking: bool,
-        open_key: Option<&str>,
-    ) -> Option<HomeAction> {
-        let rect = ui.max_rect();
-        ui.painter()
-            .rect_filled(rect, 0, tokens.surface.to_opaque());
-        ui.painter()
-            .vline(rect.left() + 0.5, rect.y_range(), tokens.hairline());
-        let header = Header::new("activity")
-            .trailing("live")
-            .action(PaneAction::new("x", "hide the activity"))
-            .show(ui);
-        if header.clicked == Some(0) {
-            self.activity_hidden = true;
-        }
-        let mut action = None;
-        let drop_height = 210.0;
-        let list = Rect::from_min_max(
-            pos2(rect.left() + 12.0, ui.cursor().top() + 6.0),
-            pos2(rect.right() - 12.0, rect.bottom() - drop_height - 12.0),
-        );
-        let mut list_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(list)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        egui::ScrollArea::vertical()
-            .id_salt("home-activity")
-            .auto_shrink(false)
-            .show(&mut list_ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let events = library.activity();
-                if events.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label(
-                        egui::RichText::new("what you open, mark and ask shows here")
-                            .font(theme::mono(11.0))
-                            .color(tokens.faint),
-                    );
-                }
-                let today = Local::now().date_naive();
-                let mut group: Option<chrono::NaiveDate> = None;
-                for event in events.iter().rev().take(200) {
-                    let Some(time) = Local.timestamp_opt(event.at as i64, 0).single() else {
-                        continue;
-                    };
-                    let date = time.date_naive();
-                    if group.is_some_and(|group| group != date)
-                        || (group.is_none() && date != today)
-                    {
-                        let label = match (today - date).num_days() {
-                            0 => "today".to_owned(),
-                            1 => "yesterday".to_owned(),
-                            _ => time.format("%a %d %b").to_string().to_lowercase(),
-                        };
-                        ui.add_space(4.0);
-                        motif::rule_title(ui, &label, None);
-                    }
-                    group = Some(date);
-                    // Clicks only: the keys and the pad stay in home's column.
-                    let (row, response) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::CLICK);
-                    if response.hovered() {
-                        ui.painter().rect_filled(row, 0, tokens.hover);
-                    }
-                    let y = row.center().y;
-                    let font = theme::mono(11.0);
-                    ui.painter().text(
-                        pos2(row.left() + 2.0, y),
-                        Align2::LEFT_CENTER,
-                        format!("{:02}:{:02}", time.hour(), time.minute()),
-                        theme::mono(10.0),
-                        tokens.faint,
-                    );
-                    ui.painter().text(
-                        pos2(row.left() + 52.0, y),
-                        Align2::LEFT_CENTER,
-                        event.kind.verb(),
-                        font.clone(),
-                        tokens.muted,
-                    );
-                    let name = event
-                        .path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let (text, color) = match event.kind {
-                        ActivityKind::Read => (
-                            format!("{name} · {}", minutes(event.seconds)),
-                            tokens.text_2,
-                        ),
-                        ActivityKind::Highlight | ActivityKind::Bookmark => {
-                            (format!("{} · {name}", event.detail), tokens.accent_text)
-                        }
-                        ActivityKind::Ask => (format!("\"{}\"", event.detail), tokens.info),
-                        ActivityKind::Translate => (format!("{name} {}", event.detail), tokens.ok),
-                        _ => (format!("{name} {}", event.detail), tokens.text_2),
-                    };
-                    glyphst_ui::text::row(
-                        ui,
-                        pos2(row.left() + 96.0, y),
-                        text,
-                        font,
-                        color,
-                        row.right() - row.left() - 100.0,
-                    );
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        action = Some(HomeAction::Open(event.path.clone()));
-                    }
-                }
-            });
-        // The drop zone.
-        let zone = Rect::from_min_max(
-            pos2(rect.left() + 12.0, rect.bottom() - drop_height),
-            pos2(rect.right() - 12.0, rect.bottom() - 12.0),
-        );
-        if drop_zone(ui, tokens, zone, picking, open_key, "home-open-row") {
+        ui.add_space(28.0);
+        let (zone, _) = ui.allocate_exact_size(vec2(column, 180.0), Sense::hover());
+        if drop_zone(
+            ui,
+            tokens,
+            zone,
+            home.picking,
+            home.open_key.as_deref(),
+            "home-open-row",
+        ) {
             action = Some(HomeAction::OpenDialog);
         }
+        ui.add_space(48.0);
         action
     }
 }
@@ -491,62 +271,26 @@ pub fn drop_zone(
     open
 }
 
-/// The documents home lists, with what is known of each: those opened
-/// before, most recent first, then the rest of the library by path. The
-/// order is fixed, so equal times never trade places between frames.
-pub fn documents(library: &LibraryStore, page_counts: &BTreeMap<String, usize>) -> Vec<Doc> {
-    let doc = |path: &Path| {
-        let item = library.library_item_for_path(path);
-        let authors = item
-            .map(|item| {
-                let names: Vec<&str> = item
-                    .creators
-                    .iter()
-                    .map(|creator| creator.name.as_str())
-                    .collect();
-                match names.len() {
-                    0 => String::new(),
-                    1 | 2 => names.join(", "),
-                    _ => format!("{} et al.", names[0]),
-                }
-            })
-            .unwrap_or_default();
-        let title = item
-            .map(|item| item.title.clone())
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| title_of(path));
-        Doc {
-            path: path.to_path_buf(),
-            title,
-            authors,
-            year: item.and_then(|item| item.year),
-            kind: kind_of(path),
-            page: 1,
-            pages: page_counts.get(&path.display().to_string()).copied(),
-            opened: None,
-        }
-    };
+/// The documents home lists, most recently opened first. The order is
+/// fixed, so equal times never trade places between frames.
+pub fn documents(library: &ReaderStore, page_counts: &BTreeMap<String, usize>) -> Vec<Doc> {
     let mut history: Vec<_> = library.history_entries().iter().collect();
     history.sort_by(|a, b| b.opened.cmp(&a.opened).then_with(|| a.path.cmp(&b.path)));
     let mut seen = HashSet::new();
     let mut docs = Vec::new();
     for entry in history {
-        if seen.insert(entry.path.as_path()) {
-            let mut found = doc(&entry.path);
-            found.page = entry.position.page.max(1);
-            found.opened = Some(entry.opened);
-            docs.push(found);
+        let path = entry.path.as_path();
+        if seen.insert(path) {
+            docs.push(Doc {
+                path: path.to_path_buf(),
+                title: title_of(path),
+                kind: kind_of(path),
+                page: entry.position.page.max(1),
+                pages: page_counts.get(&path.display().to_string()).copied(),
+                opened: Some(entry.opened),
+            });
         }
     }
-    let mut attachments: Vec<&Path> = library
-        .library_attachments()
-        .iter()
-        .map(|attachment| attachment.path.as_path())
-        .filter(|path| !seen.contains(path))
-        .collect();
-    attachments.sort();
-    attachments.dedup();
-    docs.extend(attachments.into_iter().map(doc));
     docs
 }
 
@@ -585,208 +329,13 @@ pub fn cover_row(
     action
 }
 
-impl Home {
-    /// The reading (frame 04): `── reading ── last 12 months` and
-    /// `[ activity → ]` on the column's right edge, the heatmap with its
-    /// numbers at the right (under it when even a few months would not fit
-    /// beside them), and under it the day pointed at and the legend. A
-    /// column too narrow for a year of weeks shows the last whole months
-    /// that fit (frame 04e).
-    fn reading(
-        &mut self,
-        ui: &mut egui::Ui,
-        tokens: &Tokens,
-        library: &LibraryStore,
-        docs: &[Doc],
-        width: f32,
-    ) -> Option<HomeAction> {
-        let mut action = None;
-        let today = Local::now().date_naive();
-        let (months, beside) = heat_months(today, width);
-        if self
-            .heat
-            .as_ref()
-            .is_none_or(|heat| heat.key != (library.reading_sessions().len(), today, months))
-        {
-            self.heat = Some(Heat::new(library, today, months));
-        }
-        let heat = self.heat.as_ref()?;
-        let span = if heat.months_shown == 1 {
-            "this month".to_owned()
-        } else {
-            format!("last {} months", heat.months_shown)
-        };
-        // The rule, and `[ activity → ]` on the right edge.
-        let (row, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
-        let mut button_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(row)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        );
-        let button = button_ui.add(Button::bracket("activity →"));
-        if button.clicked() {
-            action = Some(HomeAction::Activity(None));
-        }
-        motif::paint_rule_title(
-            ui,
-            row.with_max_x(button.rect.left() - 12.0),
-            &format!("reading  ──  {span}"),
-            None,
-            true,
-        );
-        ui.add_space(10.0);
-        let map = Heatmap::new(&heat.levels)
-            .months(&heat.months)
-            .today(heat.days.index(today).unwrap_or(usize::MAX));
-        let map_size = map.size();
-        let stats_height = 3.0 * 47.0;
-        let height = if beside {
-            map_size.y.max(stats_height)
-        } else {
-            map_size.y
-        };
-        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        let mut map_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_size(area.min, map_size))
-                .layout(egui::Layout::left_to_right(egui::Align::Min)),
-        );
-        let shown = map.show(&mut map_ui);
-        if let Some(day) = shown.clicked {
-            action = Some(HomeAction::Activity(Some(heat.days.date(day))));
-        }
-        let (current, longest) = heat.streaks;
-        let days = heat.days.reading_days().max(1) as u64;
-        let stats = [
-            (
-                hours(heat.days.total()),
-                format!("in {}", span.trim_start_matches("last ")),
-            ),
-            (
-                format!("{current} {}", if current == 1 { "day" } else { "days" }),
-                format!("streak · best {longest}"),
-            ),
-            (
-                minutes(heat.days.total() / days),
-                "a reading day".to_owned(),
-            ),
-        ];
-        let stat = |ui: &egui::Ui, at: egui::Pos2, value: &str, key: &str| {
-            ui.painter().text(
-                at,
-                Align2::LEFT_TOP,
-                value,
-                theme::mono_strong(15.0),
-                tokens.text,
-            );
-            ui.painter().text(
-                at + vec2(0.0, 22.0),
-                Align2::LEFT_TOP,
-                key,
-                theme::mono(10.0),
-                tokens.faint,
-            );
-        };
-        if beside {
-            let x = area.right() - HEAT_STATS;
-            for (index, (value, key)) in stats.iter().enumerate() {
-                stat(
-                    ui,
-                    pos2(x, area.top() + 18.0 + index as f32 * 47.0),
-                    value,
-                    key,
-                );
-            }
-        }
-        ui.add_space(6.0);
-        // The day pointed at (today otherwise), and the legend on the
-        // column's right edge.
-        let (foot, _) = ui.allocate_exact_size(vec2(width, 12.0), Sense::hover());
-        let mut legend_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(foot)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        );
-        let legend = heatmap::legend(&mut legend_ui).rect;
-        let day = shown.hovered.map_or(today, |day| heat.days.date(day));
-        glyphst_ui::text::row(
-            ui,
-            pos2(foot.left() + 30.0, foot.center().y),
-            day_summary(library, docs, day),
-            theme::mono(9.0),
-            tokens.faint,
-            (legend.left() - foot.left() - 46.0).max(0.0),
-        );
-        if !beside {
-            ui.add_space(12.0);
-            let (under, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
-            let step = width / stats.len() as f32;
-            for (index, (value, key)) in stats.iter().enumerate() {
-                stat(
-                    ui,
-                    pos2(under.left() + index as f32 * step, under.top()),
-                    value,
-                    key,
-                );
-            }
-        }
-        action
-    }
-}
-
-/// The months home's heatmap shows in a column `width` wide, and whether
-/// its numbers sit beside it: a year of weeks when it fits beside them,
-/// else the last whole months that fit, under them when fewer than
-/// [`HEAT_MIN_MONTHS`] would fit beside.
-fn heat_months(today: chrono::NaiveDate, width: f32) -> (u32, bool) {
-    let beside = Heatmap::weeks_in(width - HEAT_STATS - HEAT_GAP, 12.0);
-    if beside >= 53 {
-        return (12, true);
-    }
-    let months = reading_days::months_in(today, beside);
-    if months >= HEAT_MIN_MONTHS {
-        return (months, true);
-    }
-    let alone = Heatmap::weeks_in(width, 12.0);
-    if alone >= 53 {
-        (12, false)
-    } else {
-        (reading_days::months_in(today, alone), false)
-    }
-}
-
-/// `wed 15 oct · 38 min · attention.pdf, bert-2018.pdf`.
-fn day_summary(library: &LibraryStore, docs: &[Doc], day: chrono::NaiveDate) -> String {
-    let sessions = reading_days::sessions_on(library.reading_sessions(), day);
-    let seconds: u64 = sessions.iter().map(|session| session.seconds).sum();
-    let mut names: Vec<String> = Vec::new();
-    for session in &sessions {
-        let name = docs
-            .iter()
-            .find(|doc| doc.path == session.path)
-            .map(|doc| doc.title.clone())
-            .unwrap_or_else(|| title_of(&session.path));
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    let mut line = reading_days::day_label(day);
-    if seconds == 0 {
-        line.push_str(" · no reading");
-    } else {
-        line.push_str(&format!(" · {}", reading_days::duration_label(seconds)));
-        line.push_str(&format!(" · {}", names.join(", ").to_lowercase()));
-    }
-    line
-}
-
-/// `── wed 15 oct ── 09:42 ──`, the greeting and the week's numbers, with
-/// the wordmark at the right.
-fn greeting(ui: &mut egui::Ui, tokens: &Tokens, library: &LibraryStore, docs: &[Doc]) {
+/// `── wed 15 oct ── 09:42 ──` and the greeting, with the wordmark at the
+/// right.
+fn greeting(ui: &mut egui::Ui, tokens: &Tokens, docs: &[Doc]) {
     let now = Local::now();
     let date = now.format("%a %d %b").to_string().to_lowercase();
     let time = now.format("%H:%M").to_string();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
     let top = Rect::from_min_size(rect.min, vec2(240.0, 18.0));
     motif::paint_rule_title(ui, top, &format!("{date}  ──  {time}"), None, true);
     let part = match now.hour() {
@@ -812,30 +361,6 @@ fn greeting(ui: &mut egui::Ui, tokens: &Tokens, library: &LibraryStore, docs: &[
         format!("{part}. {count}"),
         theme::semibold(22.0),
         tokens.text,
-    );
-    let week_start = {
-        let days = u64::from(now.weekday().num_days_from_monday());
-        let midnight = now
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .and_then(|time| Local.from_local_datetime(&time).single());
-        midnight.map_or(0, |midnight| {
-            midnight.timestamp().max(0) as u64 - days * 86_400
-        })
-    };
-    let read = library.reading_seconds(week_start, None);
-    let chats = library.ai_sessions().len();
-    let stats = format!(
-        "{} read this week · {} highlights · {chats} chats",
-        hours(read),
-        library.highlight_count()
-    );
-    ui.painter().text(
-        pos2(rect.left(), rect.top() + 74.0),
-        Align2::LEFT_CENTER,
-        stats,
-        theme::mono(11.0),
-        tokens.muted,
     );
     // The wordmark: the name in bold mono over its offset shadow line.
     if rect.width() > 700.0 {
@@ -872,7 +397,6 @@ fn greeting(ui: &mut egui::Ui, tokens: &Tokens, library: &LibraryStore, docs: &[
 fn continue_card(
     ui: &mut egui::Ui,
     tokens: &Tokens,
-    library: &LibraryStore,
     doc: &Doc,
     cover: Option<crate::covers::CoverTexture>,
     width: f32,
@@ -921,14 +445,7 @@ fn continue_card(
                     title.wrap.break_anywhere = false;
                     title.wrap.overflow_character = Some('…');
                     ui.label(title);
-                    let mut meta = Vec::new();
-                    if !doc.authors.is_empty() {
-                        meta.push(doc.authors.to_lowercase());
-                    }
-                    if let Some(year) = doc.year {
-                        meta.push(year.to_string());
-                    }
-                    meta.push(doc.kind.clone());
+                    let mut meta = vec![doc.kind.clone()];
                     if let Some(pages) = doc.pages {
                         meta.push(format!("{pages} pages"));
                     }
@@ -946,18 +463,10 @@ fn continue_card(
                         if let Some(progress) = doc.progress() {
                             ui.add(Meter::new(progress).bar().width((info * 0.4).min(180.0)));
                         }
-                        let today = {
-                            let now = current_timestamp();
-                            now - now % 86_400
-                        };
-                        let minutes_today = library.reading_seconds(today, Some(&doc.path));
-                        let mut place = match doc.pages {
+                        let place = match doc.pages {
                             Some(pages) => format!("p.{} / {pages}", doc.page),
                             None => format!("p.{}", doc.page),
                         };
-                        if minutes_today >= 60 {
-                            place.push_str(&format!(" · {} today", minutes(minutes_today)));
-                        }
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(place)
@@ -1026,7 +535,7 @@ fn notice(ui: &mut egui::Ui, tokens: &Tokens, error: &str) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                egui::RichText::new("the library is unavailable")
+                egui::RichText::new("reading history is unavailable")
                     .font(theme::mono(12.0))
                     .color(tokens.err),
             );
@@ -1123,25 +632,6 @@ pub(crate) fn day(at: u64, now: u64) -> String {
     }
 }
 
-/// `38 min`, `2h 05`.
-fn minutes(seconds: u64) -> String {
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        format!("{minutes} min")
-    } else {
-        format!("{}h {:02}", minutes / 60, minutes % 60)
-    }
-}
-
-/// `12h`, `40 min`.
-fn hours(seconds: u64) -> String {
-    if seconds >= 3_600 {
-        format!("{}h", seconds / 3_600)
-    } else {
-        format!("{} min", seconds / 60)
-    }
-}
-
 /// `Three`, `12`.
 fn number_word(n: usize) -> String {
     const WORDS: [&str; 10] = [
@@ -1170,8 +660,6 @@ mod tests {
         let doc = |page, pages, opened| Doc {
             path: PathBuf::from("/a.pdf"),
             title: "a".into(),
-            authors: String::new(),
-            year: None,
             kind: "pdf".into(),
             page,
             pages,
@@ -1186,8 +674,8 @@ mod tests {
 
     #[test]
     fn documents_keep_one_order_when_times_tie() {
-        use glyphst_library::{DocumentPosition, HistoryEntry};
-        let mut library = LibraryStore::memory();
+        use glyphst_store::{DocumentPosition, HistoryEntry};
+        let mut library = ReaderStore::memory();
         let entry = |path: &str, opened| HistoryEntry {
             path: PathBuf::from(path),
             opened,
@@ -1200,7 +688,7 @@ mod tests {
                 entry("/a.pdf", 5),
             ])
             .unwrap();
-        let paths = |library: &LibraryStore| -> Vec<PathBuf> {
+        let paths = |library: &ReaderStore| -> Vec<PathBuf> {
             documents(library, &BTreeMap::new())
                 .into_iter()
                 .map(|doc| doc.path)
@@ -1217,7 +705,7 @@ mod tests {
     /// title wraps and ends in `…` instead of widening the sections.
     #[test]
     fn a_long_title_keeps_home_in_its_column() {
-        use glyphst_library::{DocumentPosition, HistoryEntry};
+        use glyphst_store::{DocumentPosition, HistoryEntry};
         let dir = std::env::temp_dir().join(format!("glyphst-home-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let name = format!(
@@ -1226,7 +714,7 @@ mod tests {
         );
         let path = dir.join(name);
         std::fs::write(&path, b"").unwrap();
-        let mut library = LibraryStore::memory();
+        let mut library = ReaderStore::memory();
         library
             .replace_history_entries(vec![HistoryEntry {
                 path: path.clone(),
@@ -1259,37 +747,19 @@ mod tests {
                 });
                 output.textures_delta.clear();
             }
-            let main = if width - ACTIVITY_WIDTH >= layout::MIN_COLUMN + 2.0 * layout::GUTTER {
-                width - ACTIVITY_WIDTH
-            } else {
-                width
-            };
-            let column = layout::column_width(main, layout::MAX_COLUMN);
+            let column = layout::column_width(width, layout::MAX_COLUMN);
             assert!(
                 home.content.width() <= column + 0.5,
                 "at {width}: {} wide in a {column} column",
                 home.content.width()
             );
-            assert!(home.content.right() <= main, "at {width}");
+            assert!(home.content.right() <= width, "at {width}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn home_shows_a_year_or_the_last_whole_months_that_fit() {
-        let today = chrono::NaiveDate::from_ymd_opt(2025, 10, 15).unwrap();
-        assert_eq!(heat_months(today, 1040.0), (12, true));
-        // 960 window: 864 column, 44 weeks beside the numbers.
-        assert_eq!(heat_months(today, 864.0), (10, true));
-        // Too narrow for four months beside: the numbers go under.
-        assert!(!heat_months(today, 400.0).1);
-    }
-
-    #[test]
-    fn durations_read_as_the_design_writes_them() {
-        assert_eq!(minutes(38 * 60), "38 min");
-        assert_eq!(minutes(125 * 60), "2h 05");
-        assert_eq!(hours(12 * 3_600 + 5), "12h");
+    fn number_words_spell_out_small_counts() {
         assert_eq!(number_word(3), "Three");
         assert_eq!(number_word(12), "12");
     }

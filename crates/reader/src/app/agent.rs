@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use glyphst_ai::tools::ToolRegistry;
-use glyphst_core::{DocumentId, DocumentLayout, HighlightColor};
-use glyphst_library::{DocumentPosition, LibraryItem, ReadingStatus};
+use glyphst_core::{DocumentLayout, HighlightColor};
+use glyphst_store::DocumentPosition;
 use serde_json::Value;
 
 use super::ReaderApp;
@@ -21,8 +21,6 @@ use crate::{
 };
 
 const MAX_OUTLINE_ENTRIES: usize = 400;
-/// Library books the `@` menu offers at most.
-const MAX_MENTION_BOOKS: usize = 300;
 const MAX_RECENT: usize = 15;
 
 impl ReaderApp {
@@ -31,9 +29,7 @@ impl ReaderApp {
     pub(crate) fn agent_tools(&self) -> ToolRegistry {
         let mut registry = ToolRegistry::new();
         self.agent_documents.register(&mut registry);
-        self.library_jobs.lookups().register(&mut registry);
         self.agent_bridge.register(&mut registry);
-        self.search_index.register(&mut registry);
         registry
     }
 
@@ -184,15 +180,11 @@ impl ReaderApp {
     pub(crate) fn serve_agent_calls(&mut self, ctx: &egui::Context) {
         while let Ok(call) = self.agent_calls.try_recv() {
             let reply = self.agent_call(&call, ctx);
-            if let Ok(output) = &reply {
-                if !output.edits.is_empty() {
-                    self.agent_changes
-                        .record(&call.context, output.edits.clone());
-                }
-                if !output.vault.is_empty() {
-                    self.agent_changes
-                        .record_vault(&call.context, output.vault.clone());
-                }
+            if let Ok(output) = &reply
+                && !output.edits.is_empty()
+            {
+                self.agent_changes
+                    .record(&call.context, output.edits.clone());
             }
             let _ = call.reply.send(reply);
         }
@@ -209,7 +201,6 @@ impl ReaderApp {
             "get_outline" => text(self.agent_outline(self.agent_tab(a)?)),
             "get_selection" => text(self.agent_selection()?),
             "list_annotations" => text(self.agent_annotations(self.agent_tab(a)?)),
-            "open_at" => text(self.agent_open_at(a, ctx)?),
             "list_commands" => text(self.agent_commands()),
             "run_command" => text(self.agent_run_command(a, ctx)?),
             "go_to_page" => {
@@ -229,10 +220,7 @@ impl ReaderApp {
             "update_annotation" => self.agent_update_annotation(a),
             "remove_annotation" => self.agent_remove_annotation(a),
             "add_bookmark" => self.agent_add_bookmark(a),
-            "set_reading_status" | "set_library_note" => self.agent_edit_item(&call.tool, a),
-            other => self
-                .agent_library_call(other, a)
-                .unwrap_or_else(|| Err(format!("unknown tool: {other}"))),
+            other => Err(format!("unknown tool: {other}")),
         }
     }
 
@@ -258,7 +246,7 @@ impl ReaderApp {
             }
             ChangeAction::GoTo(id) => {
                 match self.agent_changes.get(id).map(|change| &change.target) {
-                    Some(crate::ai_changes::ChangeTarget::Library(edit)) => {
+                    Some(crate::ai_changes::ChangeTarget::Store(edit)) => {
                         if let Some(path) = edit.path().map(PathBuf::from) {
                             let page = edit.page();
                             self.open(&path, ctx, None);
@@ -266,12 +254,6 @@ impl ReaderApp {
                                 self.pending_actions.push(ViewAction::GoToPage(page));
                             }
                         }
-                    }
-                    Some(crate::ai_changes::ChangeTarget::VaultBlock(edit)) => {
-                        ctx.open_url(egui::OpenUrl::new_tab(format!(
-                            "file://{}",
-                            edit.path.display()
-                        )));
                     }
                     Some(crate::ai_changes::ChangeTarget::Files { scratch, .. }) => {
                         ctx.open_url(egui::OpenUrl::new_tab(format!(
@@ -355,7 +337,7 @@ impl ReaderApp {
             std::env::consts::OS
         )];
         if self.tabs.is_empty() {
-            lines.push("No documents are open; the home page shows the library.".into());
+            lines.push("No documents are open; the home page shows recent files.".into());
         }
         for (index, tab) in self.tabs.iter().enumerate() {
             let mut line = format!(
@@ -413,16 +395,13 @@ impl ReaderApp {
             .iter()
             .filter(|entry| !self.tabs.iter().any(|tab| tab.path == entry.path))
             .take(MAX_RECENT)
-            .map(
-                |entry| match self.library.library_item_for_path(&entry.path) {
-                    Some(item) => format!("- {}", describe_item(item)),
-                    None => format!(
-                        "- \"{}\" (path {})",
-                        file_name(&entry.path),
-                        entry.path.display()
-                    ),
-                },
-            )
+            .map(|entry| {
+                format!(
+                    "- \"{}\" (path {})",
+                    file_name(&entry.path),
+                    entry.path.display()
+                )
+            })
             .collect::<Vec<_>>();
         if !recent.is_empty() {
             lines.push("Recently read:".into());
@@ -450,24 +429,6 @@ impl ReaderApp {
         }
         for (label, value) in &tab.metadata {
             lines.push(format!("{label}: {value}"));
-        }
-        if let Some(item) = self.library.library_item_for_path(&tab.path) {
-            lines.push(format!("Library entry: {}", describe_item(item)));
-            if !item.abstract_text.is_empty() {
-                lines.push(format!("Abstract: {}", item.abstract_text));
-            }
-            if !item.work_note.is_empty() {
-                lines.push(format!("Book note: {}", item.work_note));
-            }
-            let tags = self
-                .library
-                .tags_for_item(item.id)
-                .into_iter()
-                .map(|tag| tag.name.clone())
-                .collect::<Vec<_>>();
-            if !tags.is_empty() {
-                lines.push(format!("Tags: {}", tags.join(", ")));
-            }
         }
         lines.push(format!(
             "Annotations: {} highlights and notes, {} bookmarks",
@@ -519,7 +480,7 @@ impl ReaderApp {
 
     fn agent_annotations(&self, index: usize) -> String {
         let path = &self.tabs[index].path;
-        let page_of = |rects: &[glyphst_library::HighlightRect]| {
+        let page_of = |rects: &[glyphst_store::HighlightRect]| {
             rects
                 .first()
                 .map_or_else(String::new, |rect| format!("page {}, ", rect.page_idx + 1))
@@ -599,16 +560,8 @@ impl ReaderApp {
     }
 
     fn agent_open(&mut self, arguments: &Value, ctx: &egui::Context) -> Result<String, String> {
-        let path = match (arguments["library_id"].as_str(), arguments["path"].as_str()) {
-            (Some(id), _) => {
-                let id = parse_library_id(id)?;
-                self.library
-                    .primary_attachment(id)
-                    .map(|attachment| attachment.path.clone())
-                    .ok_or_else(|| "the book has no file".to_string())?
-            }
-            (None, Some(path)) => PathBuf::from(path),
-            (None, None) => return Err("give a library_id or a path".into()),
+        let Some(path) = arguments["path"].as_str().map(PathBuf::from) else {
+            return Err("give a path".into());
         };
         if !path.exists() {
             return Err(format!("{} does not exist", path.display()));
@@ -667,7 +620,6 @@ impl ReaderApp {
         Ok(UiOutput {
             text: format!("Added {id} on page {}: \"{quoted}\".", page + 1),
             edits,
-            ..UiOutput::default()
         })
     }
 
@@ -732,45 +684,6 @@ impl ReaderApp {
         Ok(UiOutput {
             text: format!("Added bookmark b{id} on page {}.", page + 1),
             edits,
-            ..UiOutput::default()
-        })
-    }
-
-    fn agent_edit_item(&mut self, tool: &str, arguments: &Value) -> UiReply {
-        let id = match arguments["library_id"].as_str() {
-            Some(id) => parse_library_id(id)?,
-            None => {
-                let index = self.agent_tab(arguments)?;
-                self.library
-                    .library_item_for_path(&self.tabs[index].path)
-                    .map(|item| item.id)
-                    .ok_or("the document is not in the library")?
-            }
-        };
-        let (result, edits) = if tool == "set_reading_status" {
-            let status = match arguments["status"].as_str() {
-                Some("to_read") => ReadingStatus::ToRead,
-                Some("reading") => ReadingStatus::Reading,
-                Some("read") => ReadingStatus::Read,
-                _ => return Err("status must be to_read, reading or read".into()),
-            };
-            self.library
-                .record_edits(|library| library.set_library_item_status(id, status))
-        } else {
-            let note = arguments["note"].as_str().unwrap_or_default().to_string();
-            self.library
-                .record_edits(|library| library.set_library_item_note(id, note))
-        };
-        result.map_err(|error| format!("could not save: {error:#}"))?;
-        let title = self
-            .library
-            .library_item(id)
-            .map(|item| item.title.clone())
-            .unwrap_or_default();
-        Ok(UiOutput {
-            text: format!("Updated \"{title}\"."),
-            edits,
-            ..UiOutput::default()
         })
     }
 
@@ -778,17 +691,13 @@ impl ReaderApp {
         &mut self,
         index: usize,
         result: anyhow::Result<bool>,
-        edits: Vec<glyphst_library::LibraryEdit>,
+        edits: Vec<glyphst_store::StoreEdit>,
         done: String,
     ) -> UiReply {
         match result {
             Ok(true) => {
                 self.reload_annotations(index);
-                Ok(UiOutput {
-                    text: done,
-                    edits,
-                    ..UiOutput::default()
-                })
+                Ok(UiOutput { text: done, edits })
             }
             Ok(false) => Err("no annotation has that id; call list_annotations".into()),
             Err(error) => Err(format!("{error:#}")),
@@ -831,7 +740,7 @@ pub(crate) fn find_agents(
 pub(crate) fn mention_sources(
     tabs: &[DocumentTab],
     active: Option<usize>,
-    library: &glyphst_library::LibraryStore,
+    library: &glyphst_store::ReaderStore,
 ) -> Sources {
     let open = |tab: &DocumentTab| OpenDocument {
         id: document_id(tab.id),
@@ -870,31 +779,6 @@ pub(crate) fn mention_sources(
             .filter(|(index, _)| Some(*index) != active)
             .map(|(_, tab)| open(tab)),
     );
-    let mut items = library
-        .library_items()
-        .iter()
-        .filter(|item| item.trashed_at.is_none())
-        .collect::<Vec<_>>();
-    items.sort_by_key(|item| std::cmp::Reverse(item.updated));
-    sources.books = items
-        .into_iter()
-        .take(MAX_MENTION_BOOKS)
-        .map(|item| {
-            let mut details = describe_item(item);
-            if !item.abstract_text.is_empty() {
-                details.push_str(&format!("\nAbstract: {}", item.abstract_text));
-            }
-            if !item.work_note.is_empty() {
-                details.push_str(&format!("\nNote: {}", item.work_note));
-            }
-            details.push_str("\nOpen it with open_document to read it.");
-            let label = match item.creators.first() {
-                Some(creator) => format!("{} by {}", item.title, creator.name),
-                None => item.title.clone(),
-            };
-            (label, details)
-        })
-        .collect();
     sources
 }
 
@@ -936,34 +820,6 @@ fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-pub(super) fn describe_item(item: &LibraryItem) -> String {
-    let mut text = format!("lib_{} \"{}\"", item.id.0, item.title);
-    let creators = item
-        .creators
-        .iter()
-        .map(|creator| creator.name.as_str())
-        .collect::<Vec<_>>();
-    if !creators.is_empty() {
-        text.push_str(&format!(" by {}", creators.join(", ")));
-    }
-    if let Some(year) = item.year {
-        text.push_str(&format!(" ({year})"));
-    }
-    text.push_str(match item.status {
-        ReadingStatus::ToRead => ", to read",
-        ReadingStatus::Reading => ", reading",
-        ReadingStatus::Read => ", read",
-    });
-    text
-}
-
-pub(super) fn parse_library_id(id: &str) -> Result<DocumentId, String> {
-    id.trim_start_matches("lib_")
-        .parse()
-        .map(DocumentId)
-        .map_err(|_| format!("{id} is not a library id like lib_12"))
 }
 
 fn parse_annotation_id(arguments: &Value) -> Result<(char, u64), String> {
@@ -1008,8 +864,6 @@ mod tests {
             Ok(('n', 12))
         );
         assert!(parse_annotation_id(&json!({"annotation_id": "x1"})).is_err());
-        assert_eq!(parse_library_id("lib_7"), Ok(DocumentId(7)));
-        assert!(parse_library_id("doc_7").is_err());
         assert_eq!(parse_color(&json!("pink")), Ok(Some(HighlightColor::Pink)));
         assert_eq!(parse_color(&Value::Null), Ok(None));
         assert!(parse_color(&json!("red")).is_err());

@@ -33,7 +33,6 @@ pub enum Section {
     Appearance,
     Reading,
     Presenting,
-    Library,
     Effects,
     Translation,
     Ocr,
@@ -45,12 +44,7 @@ pub enum Section {
 const GROUPS: [(&str, &[Section]); 4] = [
     (
         "general",
-        &[
-            Section::Appearance,
-            Section::Reading,
-            Section::Presenting,
-            Section::Library,
-        ],
+        &[Section::Appearance, Section::Reading, Section::Presenting],
     ),
     ("look", &[Section::Effects]),
     (
@@ -64,11 +58,10 @@ const SIDEBAR_WIDTH: f32 = 220.0;
 const HEADER_HEIGHT: f32 = 40.0;
 
 impl Section {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Reading,
         Self::Presenting,
-        Self::Library,
         Self::Effects,
         Self::Translation,
         Self::Ocr,
@@ -91,7 +84,6 @@ impl Section {
             Self::Appearance => "palette",
             Self::Reading => "book-open",
             Self::Presenting => "presentation",
-            Self::Library => "library-big",
             Self::Effects => "wand-sparkles",
             Self::Translation => "languages",
             Self::Ocr => "scan-text",
@@ -105,7 +97,6 @@ impl Section {
             Self::Appearance => "Appearance",
             Self::Reading => "Reading",
             Self::Presenting => "Presenting",
-            Self::Library => "Library",
             Self::Effects => "Effects",
             Self::Translation => "Translation",
             Self::Ocr => "OCR",
@@ -128,18 +119,13 @@ impl Section {
                 "present presentation slides full screen fullscreen timer clock talk length \
                  countdown ring tools right click draw pen eraser laser page number"
             }
-            Self::Library => {
-                "library folder vault notes obsidian import zotero metadata lookup crossref \
-                 arxiv openalex doi isbn enrich summary tags collections"
-            }
             Self::Effects => "transition folder shader",
             Self::Translation => "translate deepl google microsoft language engine glossary",
             Self::Ocr => "ocr scan recognize text",
             Self::Ai => "ai model provider key agent claude codex mcp assistant",
             Self::Resources => {
-                "resources models download local gpu cuda coreml ocr pp-ocr indra embedding \
-                 embeddinggemma qwen rerank reranker fonts cjk chinese japanese korean noto \
-                 source han disk"
+                "resources models download local gpu cuda coreml ocr pp-ocr indra \
+                 fonts cjk chinese japanese korean noto source han disk"
             }
         }
     }
@@ -150,10 +136,6 @@ impl Section {
             Self::Appearance => "How Glyphst looks. Changes apply to every window immediately.",
             Self::Reading => "What opens at start, and what shows while you read.",
             Self::Presenting => "Full screen, the pointer, ink and the timer while you present.",
-            Self::Library => {
-                "Where your papers and books live, how they come in, and what the AI does \
-                 with them."
-            }
             Self::Effects => {
                 "Book switches, page turns and your own effects. The background and \
                  the page tint are in Appearance."
@@ -162,10 +144,9 @@ impl Section {
             Self::Ocr => "Recognizing the text of scanned pages.",
             Self::Ai => "Models and providers for the assistant and AI translation.",
             Self::Resources => {
-                "What runs on this computer: models for reading scans and searching by \
-                 meaning, and the fonts translations into Chinese, Japanese and Korean use. \
-                 Downloads are pinned and checked; pages and passages never leave the \
-                 computer."
+                "What runs on this computer: models for reading scans, and the fonts \
+                 translations into Chinese, Japanese and Korean use. Downloads are \
+                 pinned and checked; pages never leave the computer."
             }
         }
     }
@@ -189,16 +170,13 @@ pub struct SettingsWindow {
     models: crate::models_page::ModelsPage,
     /// What the Effects page asked for, for the app to do.
     pub effects_actions: Vec<crate::effects_page::Action>,
-    /// What Settings › Library asked the app to do.
-    pub library_actions: Vec<LibraryAction>,
     /// The Keyboard shortcuts row was clicked: the app opens their tab.
     pub open_shortcuts: bool,
+    /// The "clear all" translation data button was clicked: the app clears
+    /// every document's translation and cached text.
+    pub clear_translations: bool,
     /// A group of the page to scroll to once drawn (scripted runs).
     pub scroll_to: Option<String>,
-    /// Settings › Library lists the sync's conflicts.
-    pub show_conflicts: bool,
-    /// The store's secret as typed, until tested (then in the keychain).
-    pub sync_secret: String,
     /// The settings search.
     query: String,
     /// Installed families for the font pickers (chrome, prose), read once.
@@ -223,84 +201,16 @@ pub struct SettingsContext<'a> {
     pub blur_supported: Option<bool>,
     /// The background's own colour, for a scheme generated from it.
     pub background_seed: Option<[u8; 3]>,
-    /// Facts about the library for its page.
-    pub library: LibraryFacts,
+    /// Bytes translations keep on disk, for Settings › Translation.
+    pub translation_data: u64,
     /// This computer, for the models that suit it.
     pub machine: &'a glyphst_models::machine::Machine,
     /// The CJK fonts' downloads, which the progress card follows too.
     pub cjk_fonts: &'a mut crate::cjk_fonts::CjkFonts,
 }
 
-/// What Settings › Library shows about the library.
-#[derive(Clone, Debug, Default)]
-pub struct LibraryFacts {
-    /// The bytes translations keep on disk, for Settings › Translation.
-    pub translation_data: u64,
-    pub folder: Option<std::path::PathBuf>,
-    pub folder_chosen: bool,
-    pub unenriched: usize,
-    pub model: Option<String>,
-    pub zotero: Option<std::path::PathBuf>,
-    /// The search index, when it runs: how far, and its size on disk.
-    pub index: Option<(glyphst_search::IndexStatus, u64)>,
-    /// Search by meaning's download and state.
-    pub meaning: Option<crate::meaning::MeaningCard>,
-    /// The reranker's.
-    pub rerank: Option<crate::meaning::MeaningCard>,
-    /// The desktop entry that opens `glyphst://` links, when known.
-    pub link_handler: Option<String>,
-    /// How the library's sync stands.
-    pub sync: crate::library_sync::SyncStatus,
-    /// Sync tools' copies of notes in the vault.
-    pub note_copies: Vec<std::path::PathBuf>,
-    /// Items whose files are linked from outside the folder, and their
-    /// size.
-    pub linked: (usize, u64),
-}
-
-/// `path` from the home folder, cut at the front to `chars`.
-fn short_path(path: &std::path::Path, chars: usize) -> String {
-    let shown = match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok()) {
-        Some(relative) => format!("~/{}", relative.display()),
-        None => path.display().to_string(),
-    };
-    let count = shown.chars().count();
-    if count <= chars {
-        shown
-    } else {
-        let tail = shown.chars().skip(count - chars + 1).collect::<String>();
-        format!("…{tail}")
-    }
-}
-
-/// What Settings › Library asks the app to do.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LibraryAction {
-    ChooseFolder,
-    Enrich,
-    ImportZotero,
-    /// Read the library's text again from the start.
-    Reindex,
-    Meaning(crate::meaning::MeaningAction),
-    Rerank(crate::meaning::MeaningAction),
-    /// Forget the searches and the passages opened from them.
-    ForgetOpened,
-    /// Make this Reader open `glyphst://` links from other apps.
-    RegisterLinks,
-    /// Read the other computers' changes now.
-    SyncNow,
-    /// Keep the typed secret in the keychain and try the store.
-    TestSync,
-    /// Copy linked files into the library folder.
-    CopyLinked,
-    /// Open a note's copy in the system's editor.
-    OpenFile(std::path::PathBuf),
-    /// Clear every document's translation and the cached text.
-    ClearTranslations,
-}
-
 /// What translations keep on disk, and clearing it all (frame 07).
-fn translation_data(ui: &mut egui::Ui, bytes: u64, actions: &mut Vec<LibraryAction>) {
+fn translation_data(ui: &mut egui::Ui, bytes: u64, clear: &mut bool) {
     ui_settings::group(ui, "stored", |group| {
         group.row(
             "translation data",
@@ -310,598 +220,10 @@ fn translation_data(ui: &mut egui::Ui, bytes: u64, actions: &mut Vec<LibraryActi
             )),
             |ui| {
                 if ui.add(Button::bracket_muted("clear all")).clicked() {
-                    actions.push(LibraryAction::ClearTranslations);
+                    *clear = true;
                 }
             },
         );
-    });
-}
-
-/// The caption of a downloaded model's row (search by meaning, the
-/// reranker), as its card says.
-fn model_caption(card: &crate::meaning::MeaningCard, model: &str) -> String {
-    use crate::meaning::{MeaningCard, megabytes, speed};
-    match card {
-        MeaningCard::Offer { kept, total } if *kept > 0 => {
-            format!("off · {} downloaded", megabytes(*kept, *total))
-        }
-        MeaningCard::Offer { total, .. } => format!(
-            "off · {model} · {} MB, downloaded once",
-            (*total as f64 / 1_000_000.0).round()
-        ),
-        MeaningCard::Downloading {
-            what,
-            done,
-            total,
-            rate,
-            seconds_left,
-        } => format!(
-            "downloading the {what} · {} · {}",
-            megabytes(*done, *total),
-            speed(*rate, *seconds_left)
-        ),
-        MeaningCard::Retrying { seconds, .. } => {
-            format!("network lost · trying again in {seconds} s")
-        }
-        MeaningCard::Paused { done, total } => {
-            format!("paused · {} kept", megabytes(*done, *total))
-        }
-        MeaningCard::Failed { title, .. } => title.clone(),
-        MeaningCard::Starting => "starting the engine".to_string(),
-        MeaningCard::EngineFailed { log } => format!("the engine did not start · {log}"),
-        MeaningCard::OnCpu => "on · on the CPU (no GPU it can use)".to_string(),
-        MeaningCard::Ready => format!("on · {model} on this computer"),
-    }
-}
-
-/// The buttons of a downloaded model's row.
-fn model_buttons(
-    ui: &mut egui::Ui,
-    card: &crate::meaning::MeaningCard,
-    mut act: impl FnMut(crate::meaning::MeaningAction),
-) {
-    use crate::meaning::{MeaningAction, MeaningCard};
-    let mut button = |label: &str, accent: bool, action: MeaningAction| {
-        let button = if accent {
-            Button::bracket(label)
-        } else {
-            Button::bracket_muted(label)
-        };
-        if ui.add(button).clicked() {
-            act(action);
-        }
-    };
-    match card {
-        MeaningCard::Offer { kept, .. } => button(
-            if *kept > 0 { "resume" } else { "download…" },
-            true,
-            MeaningAction::Download,
-        ),
-        MeaningCard::Downloading { .. } | MeaningCard::Retrying { .. } => {
-            button("pause", false, MeaningAction::Pause);
-        }
-        MeaningCard::Paused { .. } => {
-            button("discard", false, MeaningAction::Discard);
-            button("resume", true, MeaningAction::Download);
-        }
-        MeaningCard::Failed { .. } | MeaningCard::EngineFailed { .. } => {
-            button("retry", true, MeaningAction::Download);
-        }
-        MeaningCard::Starting | MeaningCard::OnCpu | MeaningCard::Ready => {}
-    }
-}
-
-/// The library's sync (frame 07s): how, how it stands, each computer and
-/// what could not be kept.
-fn sync_group(
-    ui: &mut egui::Ui,
-    library: &mut crate::prefs::LibraryPrefs,
-    facts: &LibraryFacts,
-    actions: &mut Vec<LibraryAction>,
-    show_conflicts: &mut bool,
-    sync_secret: &mut String,
-) {
-    use crate::library_sync::{ago, ahead};
-    use crate::prefs::SyncMode;
-    let status = &facts.sync;
-    let mode = &mut library.sync;
-    ui_settings::group(ui, "sync", |group| {
-        let caption = match *mode {
-            SyncMode::Folder | SyncMode::Off if !facts.folder_chosen => {
-                "through a library folder a sync tool carries, or a webdav server or s3 bucket"
-            }
-            SyncMode::Off | SyncMode::Folder => {
-                "a sync tool (syncthing, icloud, dropbox) carries the library folder"
-            }
-            SyncMode::WebDav => "nextcloud, a nas, any webdav · glyphst mirrors the library there",
-            SyncMode::S3 => {
-                "cloudflare r2, backblaze b2, any s3 · glyphst mirrors the library there"
-            }
-        };
-        group.row("sync with", Some(caption), |ui| {
-            let before = *mode;
-            glyphst_ui::segmented::labels(
-                ui,
-                mode,
-                &[
-                    (SyncMode::Off, "off"),
-                    (SyncMode::Folder, "library folder"),
-                    (SyncMode::WebDav, "webdav"),
-                    (SyncMode::S3, "s3"),
-                ],
-            );
-            if *mode != before && *mode == SyncMode::Folder && !facts.folder_chosen {
-                *mode = SyncMode::Off;
-                actions.push(LibraryAction::ChooseFolder);
-            }
-        });
-        if *mode == SyncMode::Off {
-            return;
-        }
-        let tokens = theme::Tokens::get(group.ctx());
-        let remote = &mut library.sync_remote;
-        let field = |group: &mut ui_settings::Group<'_>,
-                     label: &str,
-                     caption: Option<&str>,
-                     value: &mut String,
-                     hint: &str| {
-            group.row(label, caption, |ui| {
-                TextField::new(value, hint).width(320.0).show(ui);
-            });
-        };
-        match *mode {
-            SyncMode::S3 => {
-                field(
-                    group,
-                    "endpoint",
-                    None,
-                    &mut remote.s3_endpoint,
-                    "https://<account>.r2.cloudflarestorage.com",
-                );
-                field(
-                    group,
-                    "region",
-                    Some("r2: auto · b2: the bucket's, like us-west-004"),
-                    &mut remote.s3_region,
-                    "auto",
-                );
-                field(group, "bucket", None, &mut remote.s3_bucket, "glyphst");
-                field(
-                    group,
-                    "prefix",
-                    Some("a folder in the bucket, or empty"),
-                    &mut remote.s3_prefix,
-                    "library/",
-                );
-                field(group, "access key id", None, &mut remote.s3_key_id, "");
-            }
-            SyncMode::WebDav => {
-                field(
-                    group,
-                    "url",
-                    Some("the library's folder on the server"),
-                    &mut remote.webdav_url,
-                    "https://cloud.example.org/remote.php/dav/files/me/Glyphst",
-                );
-                field(group, "user", None, &mut remote.webdav_user, "");
-            }
-            SyncMode::Off | SyncMode::Folder => {}
-        }
-        if matches!(*mode, SyncMode::S3 | SyncMode::WebDav) {
-            let label = if *mode == SyncMode::S3 {
-                "secret"
-            } else {
-                "password"
-            };
-            group.row(
-                label,
-                Some("kept in the system keychain once tested · an app password works best"),
-                |ui| {
-                    glyphst_ui::text::fitted(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(sync_secret)
-                                .margin(glyphst_ui::text::FIELD_MARGIN)
-                                .password(true)
-                                .hint_text("unchanged")
-                                .desired_width(320.0),
-                        )
-                    });
-                },
-            );
-            let (text, colour) = match &status.probe {
-                None => ("not tried yet".to_string(), tokens.muted),
-                Some(Ok(files)) => (
-                    format!("● connected · {files} files of other computers' changes"),
-                    tokens.ok,
-                ),
-                Some(Err(error)) => (format!("▲ {error}"), tokens.err),
-            };
-            group.row_with(
-                "connection",
-                Some(
-                    egui::RichText::new(text)
-                        .font(theme::regular(12.0))
-                        .color(colour),
-                ),
-                |ui| {
-                    if ui.add(Button::bracket("test connection")).clicked() {
-                        actions.push(LibraryAction::TestSync);
-                    }
-                },
-            );
-        }
-        let (text, colour) = match (&status.error, status.last_synced) {
-            (Some(error), _) => (format!("▲ {error}"), tokens.err),
-            (None, Some(at)) => {
-                let mut text = format!("● synced {}", ago(at));
-                if status.files_waiting > 0 {
-                    text.push_str(&format!(" · {} files on their way", status.files_waiting));
-                }
-                (text, tokens.ok)
-            }
-            (None, None) => ("○ not synced yet".to_string(), tokens.muted),
-        };
-        group.row_with(
-            "status",
-            Some(
-                egui::RichText::new(text)
-                    .font(theme::regular(12.0))
-                    .color(colour),
-            ),
-            |ui| {
-                if ui.add(Button::bracket("sync now")).clicked() {
-                    actions.push(LibraryAction::SyncNow);
-                }
-            },
-        );
-        for device in &status.devices {
-            let (text, colour) = match (device.this, device.clock_ahead) {
-                (true, _) => ("this computer".to_string(), tokens.muted),
-                (false, Some(by)) => (
-                    format!(
-                        "▲ its clock runs {} ahead · changes still merge by time",
-                        ahead(by)
-                    ),
-                    tokens.err,
-                ),
-                (false, None) => (
-                    match device.last_written {
-                        Some(at) => format!("last wrote {}", ago(at)),
-                        None => "has not written yet".to_string(),
-                    },
-                    tokens.muted,
-                ),
-            };
-            group.row_with(
-                &device.name,
-                Some(
-                    egui::RichText::new(text)
-                        .font(theme::regular(12.0))
-                        .color(colour),
-                ),
-                |_| {},
-            );
-        }
-        let problems = status.conflicts.len() + facts.note_copies.len();
-        if problems > 0 || status.parked > 0 {
-            let mut parts = Vec::new();
-            if !facts.note_copies.is_empty() {
-                parts.push(match facts.note_copies.len() {
-                    1 => "1 note kept twice".to_string(),
-                    count => format!("{count} notes kept twice"),
-                });
-            }
-            if status.parked > 0 {
-                parts.push(match status.parked {
-                    1 => "1 record waits for what it names".to_string(),
-                    count => format!("{count} records wait for what they name"),
-                });
-            }
-            if !status.conflicts.is_empty() {
-                parts.push(format!("{} left out", status.conflicts.len()));
-            }
-            group.row("conflicts", Some(&*parts.join(" · ")), |ui| {
-                let label = if *show_conflicts { "hide" } else { "show" };
-                if problems > 0 && ui.add(Button::bracket_muted(label)).clicked() {
-                    *show_conflicts = !*show_conflicts;
-                }
-            });
-            if *show_conflicts {
-                for copy in &facts.note_copies {
-                    group.row(
-                        "note kept twice",
-                        Some(&*copy.display().to_string()),
-                        |ui| {
-                            if ui.add(Button::bracket_muted("open")).clicked() {
-                                actions.push(LibraryAction::OpenFile(copy.clone()));
-                            }
-                        },
-                    );
-                }
-                for conflict in &status.conflicts {
-                    group.row("left out", Some(conflict), |_| {});
-                }
-            }
-        }
-    });
-}
-
-/// The Library page (frame 07 · library).
-fn library(
-    ui: &mut egui::Ui,
-    prefs: &mut Prefs,
-    facts: &LibraryFacts,
-    actions: &mut Vec<LibraryAction>,
-    scroll_to: &mut Option<String>,
-    show_conflicts: &mut bool,
-    sync_secret: &mut String,
-) {
-    let library = &mut prefs.library;
-    ui_settings::group(ui, "folder", |group| {
-        let folder = facts
-            .folder
-            .as_ref()
-            .map(|folder| short_path(folder, 40))
-            .unwrap_or_else(|| "in memory".to_string());
-        let caption = if facts.folder_chosen {
-            "files/ and notes/ live here · the database stays in the app's data folder"
-        } else {
-            "the app's data folder · choose a folder you can see and sync"
-        };
-        group.row("library folder", Some(caption), |ui| {
-            // The row lays out from the right.
-            if ui.add(Button::bracket_muted("move…")).clicked() {
-                actions.push(LibraryAction::ChooseFolder);
-            }
-            ui.label(RichText::new(folder).font(theme::mono(12.0)));
-        });
-        let mut vault = library.vault.clone().unwrap_or_default();
-        group.row(
-            "notes vault",
-            Some("empty: notes/ in the library folder · or point it at an obsidian vault"),
-            |ui| {
-                if TextField::new(&mut vault, "notes/ in the library folder")
-                    .width(320.0)
-                    .show(ui)
-                    .changed()
-                {
-                    library.vault = Some(vault.clone()).filter(|vault| !vault.trim().is_empty());
-                }
-            },
-        );
-        let registered = facts.link_handler.as_deref() == Some(crate::instance::HANDLER_ENTRY);
-        let caption = match &facts.link_handler {
-            _ if registered => "citations clicked in obsidian and other apps open here".to_string(),
-            Some(other) => format!("{other} opens them now"),
-            None => "open citations from obsidian and other apps here".to_string(),
-        };
-        group.row("glyphst:// links", Some(&*caption), |ui| {
-            let button = if registered {
-                Button::bracket_muted("register again")
-            } else {
-                Button::bracket("register")
-            };
-            if ui.add(button).clicked() {
-                actions.push(LibraryAction::RegisterLinks);
-            }
-        });
-        // Items added before the library copied files in.
-        let (linked, bytes) = facts.linked;
-        if linked > 0 {
-            let caption = format!(
-                "{} point at files outside the folder · {} · the originals stay",
-                if linked == 1 {
-                    "1 item".to_string()
-                } else {
-                    format!("{linked} items")
-                },
-                crate::sidebar::format_size(bytes)
-            );
-            group.row("linked files", Some(&*caption), |ui| {
-                if ui.add(Button::bracket("copy into the folder…")).clicked() {
-                    actions.push(LibraryAction::CopyLinked);
-                }
-            });
-        }
-    });
-    ui.add_space(10.0);
-    if scroll_to.as_deref() == Some("sync") {
-        let at = egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0));
-        ui.scroll_to_rect(at, Some(egui::Align::Min));
-        *scroll_to = None;
-    }
-    sync_group(ui, library, facts, actions, show_conflicts, sync_secret);
-    ui.add_space(10.0);
-    ui_settings::group(ui, "adding", |group| {
-        group.row(
-            "look up metadata online",
-            Some("arxiv · crossref · openalex · open library"),
-            |ui| {
-                ui.add(Switch(&mut library.look_up_online));
-            },
-        );
-        group.row(
-            "contact email",
-            Some("optional · sent to crossref only, for its polite pool"),
-            |ui| {
-                TextField::new(&mut library.contact_email, "you@example.org")
-                    .width(320.0)
-                    .show(ui);
-            },
-        );
-    });
-    ui.add_space(10.0);
-    if scroll_to.as_deref() == Some("ai") {
-        let at = egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0));
-        ui.scroll_to_rect(at, Some(egui::Align::Min));
-        *scroll_to = None;
-    }
-    ui_settings::group(ui, "ai", |group| {
-        group.row(
-            "enrich new items",
-            Some("a summary and tags for each item added, and a collection when one fits"),
-            |ui| {
-                ui.add(Switch(&mut library.enrich_new));
-            },
-        );
-        group.row(
-            "ai may create tags",
-            Some("up to 2 per item · otherwise only tags you already use"),
-            |ui| {
-                ui.add(Switch(&mut library.ai_create_tags));
-            },
-        );
-        group.row(
-            "new collections",
-            Some("the ai only proposes them; your tree changes when you create one"),
-            |ui| {
-                ui.add(Switch(&mut library.suggest_collections));
-            },
-        );
-        group.row(
-            "existing collections",
-            Some("file only when the ai is sure; none is required"),
-            |ui| {
-                glyphst_ui::segmented::labels(
-                    ui,
-                    &mut library.auto_file_collections,
-                    &[(false, "suggest"), (true, "file")],
-                );
-            },
-        );
-        let model = facts
-            .model
-            .clone()
-            .unwrap_or_else(|| "none · choose one in ai & agents".to_string());
-        group.row(
-            "library model",
-            Some(&*format!("{model} · set in ai & agents")),
-            |ui| {
-                if facts.unenriched > 0
-                    && ui
-                        .add(Button::bracket(&if facts.unenriched == 1 {
-                            "enrich 1 item…".to_string()
-                        } else {
-                            format!("enrich {} items…", facts.unenriched)
-                        }))
-                        .clicked()
-                {
-                    actions.push(LibraryAction::Enrich);
-                }
-            },
-        );
-    });
-    ui.add_space(10.0);
-    if scroll_to.as_deref() == Some("search") {
-        let at = egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0));
-        ui.scroll_to_rect(at, Some(egui::Align::Min));
-        *scroll_to = None;
-    }
-    ui_settings::group(ui, "search", |group| {
-        let caption = match &facts.index {
-            Some((status, bytes)) => {
-                let mut caption = format!(
-                    "{} / {} read · {} passages · {}",
-                    status.done,
-                    status.docs,
-                    status.chunks,
-                    crate::sidebar::format_size(*bytes)
-                );
-                if status.waiting() > 0
-                    && let Some(left) = crate::library_search::time_left(status)
-                {
-                    caption.push_str(&format!(" · {left}"));
-                }
-                if status.meaning && status.embedded < status.chunks {
-                    caption.push_str(&format!(
-                        " · meaning {} / {}",
-                        status.embedded, status.chunks
-                    ));
-                }
-                caption
-            }
-            None => "starts with the library".to_string(),
-        };
-        group.row("text index", Some(&*caption), |ui| {
-            // The row lays out from the right.
-            if facts.index.is_some() {
-                if ui.add(Button::bracket_muted("read again")).clicked() {
-                    actions.push(LibraryAction::Reindex);
-                }
-                let label = if library.index_paused {
-                    "resume"
-                } else {
-                    "pause"
-                };
-                if ui.add(Button::bracket(label)).clicked() {
-                    library.index_paused = !library.index_paused;
-                }
-            }
-        });
-        if let Some(card) = &facts.meaning {
-            let caption = model_caption(card, "EmbeddingGemma 2");
-            group.row("search by meaning", Some(&*caption), |ui| {
-                model_buttons(ui, card, |action| {
-                    actions.push(LibraryAction::Meaning(action));
-                });
-            });
-        }
-        if let Some(card) = &facts.rerank {
-            use crate::meaning::MeaningCard;
-            let downloaded = matches!(
-                card,
-                MeaningCard::Starting
-                    | MeaningCard::EngineFailed { .. }
-                    | MeaningCard::OnCpu
-                    | MeaningCard::Ready
-            );
-            let caption = if downloaded && !library.rerank {
-                "off · downloaded".to_string()
-            } else {
-                model_caption(card, "bge-reranker-v2-m3")
-            };
-            group.row("rerank the best matches", Some(&*caption), |ui| {
-                if downloaded {
-                    ui.add(Switch(&mut library.rerank));
-                } else {
-                    model_buttons(ui, card, |action| {
-                        actions.push(LibraryAction::Rerank(action));
-                    });
-                }
-            });
-        }
-        group.row(
-            "llama-server",
-            Some("empty: the one downloaded with the model · or a path to your own"),
-            |ui| {
-                TextField::new(&mut library.llama_server, "the downloaded one")
-                    .width(320.0)
-                    .show(ui);
-            },
-        );
-        group.row(
-            "learn from what I open",
-            Some("to measure search · on this computer only"),
-            |ui| {
-                if ui.add(Button::bracket_muted("forget")).clicked() {
-                    actions.push(LibraryAction::ForgetOpened);
-                }
-                ui.add(Switch(&mut library.learn_from_opened));
-            },
-        );
-    });
-    ui.add_space(10.0);
-    ui_settings::group(ui, "import", |group| {
-        let caption = facts
-            .zotero
-            .as_ref()
-            .map(|path| format!("{} found", path.display()))
-            .unwrap_or_else(|| "no zotero data folder found".to_string());
-        group.row("zotero", Some(&*caption), |ui| {
-            if ui.add(Button::bracket("import from zotero…")).clicked() {
-                actions.push(LibraryAction::ImportZotero);
-            }
-        });
     });
 }
 
@@ -1185,15 +507,6 @@ impl SettingsWindow {
                     }
                     Section::Reading => reading(ui, app.prefs),
                     Section::Presenting => presenting(ui, app.prefs),
-                    Section::Library => library(
-                        ui,
-                        app.prefs,
-                        &app.library,
-                        &mut self.library_actions,
-                        &mut self.scroll_to,
-                        &mut self.show_conflicts,
-                        &mut self.sync_secret,
-                    ),
                     Section::Effects => {
                         // The previews are animated.
                         ui.ctx().request_repaint();
@@ -1211,11 +524,7 @@ impl SettingsWindow {
                     }
                     Section::Translation => {
                         self.providers.translation(ui, app.user);
-                        translation_data(
-                            ui,
-                            app.library.translation_data,
-                            &mut self.library_actions,
-                        );
+                        translation_data(ui, app.translation_data, &mut self.clear_translations);
                     }
                     Section::Ocr => {
                         if self.providers.ocr(ui, app.user) {
@@ -1227,10 +536,7 @@ impl SettingsWindow {
                         ui,
                         crate::models_page::ModelsContext {
                             user: app.user,
-                            library: &mut app.prefs.library,
-                            facts: &app.library,
                             machine: app.machine,
-                            actions: &mut self.library_actions,
                             cjk_fonts: app.cjk_fonts,
                         },
                     ),
@@ -1601,6 +907,36 @@ fn reading(ui: &mut egui::Ui, prefs: &mut Prefs) {
             },
         );
         group.row(
+            "minimum stroke width",
+            Some("thicken hairlines and fine technical drawings in device pixels"),
+            |ui| {
+                const CHOICES: &[(f32, &str)] = &[
+                    (0.0, "off"),
+                    (0.5, "0.5 px"),
+                    (0.75, "0.75 px"),
+                    (1.0, "1 px"),
+                ];
+                let mut current = CHOICES
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, (a, _)), (_, (b, _))| {
+                        (prefs.min_stroke_width_px - a)
+                            .abs()
+                            .total_cmp(&(prefs.min_stroke_width_px - b).abs())
+                    })
+                    .map_or(0, |(index, _)| index);
+                let labels: [(usize, &str); 4] = [
+                    (0, CHOICES[0].1),
+                    (1, CHOICES[1].1),
+                    (2, CHOICES[2].1),
+                    (3, CHOICES[3].1),
+                ];
+                if glyphst_ui::segmented::labels(ui, &mut current, &labels) {
+                    prefs.min_stroke_width_px = CHOICES[current].0;
+                }
+            },
+        );
+        group.row(
             "vim keys",
             Some("j / k scroll, gg / G for pages; pending keys show in the corner"),
             |ui| {
@@ -1836,7 +1172,7 @@ mod tests {
                         system_theme: Some(ThemeKind::Dark),
                         blur_supported: Some(false),
                         background_seed: None,
-                        library: LibraryFacts::default(),
+                        translation_data: 0,
                         machine: &glyphst_models::machine::Machine::default(),
                         cjk_fonts: &mut crate::cjk_fonts::CjkFonts::default(),
                     },

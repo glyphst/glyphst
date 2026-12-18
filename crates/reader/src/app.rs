@@ -13,14 +13,13 @@ use glyphst_core::{
     DocumentFormat, DocumentLayout, DocumentPageLayout, DocumentRotation, EpubLayout,
 };
 use glyphst_effects::EffectDef;
-use glyphst_library::{ActivityKind, DocumentPosition, HighlightColor, LibraryStore};
 use glyphst_pdf::text::LinkTarget;
 use glyphst_pdf_translation_service::ExportLayout;
+use glyphst_store::{DocumentPosition, HighlightColor, ReaderStore};
 use glyphst_ui::Tip;
 use glyphst_ui::craft::docking::Zone;
 
 use crate::{
-    activity_view::{ActivityAction, ActivityView},
     ai::{AskContext, Assistant, PanelAction},
     annotations::{self, AnnotationId, Annotations},
     commands::{Command, Needs},
@@ -63,11 +62,9 @@ use crate::{
 };
 
 pub(crate) mod agent;
-mod agent_library;
 mod chrome;
 mod couch;
 mod page_chrome;
-mod pages;
 mod present;
 mod ring;
 mod status_bar;
@@ -109,8 +106,6 @@ const SELECT_SCROLL: f64 = 14.0;
 /// How the app was started.
 pub struct Launch {
     pub files: Vec<PathBuf>,
-    /// `glyphst://` links to open once the library is up.
-    pub urls: Vec<String>,
     pub harness: Option<Harness>,
     pub background: Option<String>,
     /// Book switches' and page turns' transition.
@@ -190,9 +185,6 @@ pub struct Launch {
     pub shortcuts: bool,
     /// Shows frame 01 of the design (every component) instead of home.
     pub gallery: bool,
-    /// Scripted runs: the library tab over a canned library (`all`,
-    /// `item` with a paper chosen, `review`).
-    pub library_demo: Option<String>,
     /// Scripted runs: commands run once the documents are open.
     pub commands: Vec<Command>,
     /// Scripted runs: a region drawn on a page (from 1) at startup.
@@ -274,8 +266,6 @@ struct NoteEditor {
 enum ToastUndo {
     /// The highlight just saved.
     Highlight(AnnotationId),
-    /// The merge just made.
-    Merge(Box<glyphst_library::LibraryEdit>),
 }
 
 pub struct ReaderApp {
@@ -298,7 +288,7 @@ pub struct ReaderApp {
     pub(crate) system_theme: Option<ThemeKind>,
     /// The compositor's blur behind the transparent window.
     window_blur: WindowBlur,
-    pub(crate) library: LibraryStore,
+    pub(crate) library: ReaderStore,
     pub(crate) tabs: Vec<DocumentTab>,
     /// Index into `tabs` of the focused pane's tab; `None` shows the home
     /// tab.
@@ -337,20 +327,6 @@ pub struct ReaderApp {
     /// The animations over pages that are slow to load.
     pub(crate) generations: Generations,
     started: Instant,
-    /// Links other processes forward to this Reader (`instance.rs`), and
-    /// links waiting for the library's search to locate their passages.
-    instance: Option<crate::instance::Instance>,
-    pending_links: Vec<crate::links::Link>,
-    /// Which app opens `glyphst://` links, asked once for Settings.
-    link_handler: Option<Option<String>>,
-    /// Concept pages being written (id and title), and topics for new ones.
-    page_writer: crate::page_writer::PageWriter,
-    page_writing: Vec<(u64, String)>,
-    page_topics: Vec<crate::knowledge::TopicSuggestion>,
-    /// A library demo set up a vault in a temporary folder.
-    demo_vault: bool,
-    /// The items close in meaning related suggestions were last made from.
-    neighbours_seen: Option<std::sync::Arc<crate::library_search::Neighbours>>,
     pub(crate) pads: Pads,
     pad_router: Router,
     pub(crate) pad_keymap: crate::pad_keys::PadKeymap,
@@ -434,8 +410,6 @@ pub struct ReaderApp {
     agent_calls: std::sync::mpsc::Receiver<crate::ai_bridge::UiCall>,
     /// The open documents, for the agents' reading tools.
     agent_documents: crate::ai_tools::DocumentDirectory,
-    /// The search index, for the assistant's library search.
-    search_index: crate::search_tools::IndexHandle,
     /// What agents changed, for review and undo.
     pub(crate) agent_changes: crate::ai_changes::ChangeLog,
     /// The MCP server for external agents, started when first needed.
@@ -491,10 +465,6 @@ pub struct ReaderApp {
     /// The window had the keyboard focus last frame (files changed while
     /// it was away are reloaded when it comes back).
     was_focused: bool,
-    /// Home's document count and their size on disk.
-    library_size: Option<(usize, u64)>,
-    /// The span of reading running, for the activity log.
-    reading: crate::reading_clock::ReadingClock,
     pub(crate) keymap: Keymap,
     /// The start of a key sequence and a count typed so far.
     pub(crate) pending_keys: keys::Pending,
@@ -511,52 +481,11 @@ pub struct ReaderApp {
     page_return: Option<u64>,
     /// First-page covers for home and the launcher.
     covers: crate::covers::Covers,
-    /// Files coming into the library (dropped, or added as they open).
-    importer: crate::import::Importer,
-    /// Metadata lookups and the library model's pass, in the background.
-    library_jobs: crate::library_jobs::LibraryJobs,
-    /// The settings the library jobs last ran with; a change lets a paused
-    /// AI pass try again.
-    library_jobs_settings: Option<std::sync::Arc<glyphst_settings::Settings>>,
-    /// Item notes in the Markdown vault.
-    vault_sync: crate::vault_sync::VaultSync,
-    library_sync: crate::library_sync::LibrarySync,
-    /// Back and forward across tabs, library views and jumps.
+    /// Back and forward across tabs and jumps.
     pub(crate) nav: crate::nav::NavHistory,
-    /// A scripted run shows the canned library (`--library-demo`).
-    demo_library: bool,
-    /// The demo's document shows as being added to the library.
-    demo_adding: bool,
-    /// A scripted run's search index report (`--library-demo processing`).
-    demo_text: Option<glyphst_search::indexer::ItemStates>,
-    /// The database was copied aside before syncing (once a run).
-    sync_backed_up: bool,
-    /// The sidebar's item card (its note, read once per item).
-    sidebar_card: crate::library_tab::LibraryTab,
-    /// The library's dialog showing (frames 04h, 04k, 06d).
-    library_dialog: Option<crate::library_dialogs::Dialog>,
-    /// The library's files moving to the folder chosen.
-    folder_move: Option<crate::library_dialogs::FolderMove>,
-    /// Works added by identifier, their PDFs downloading.
-    work_adds: Vec<crate::library_dialogs::WorkAdd>,
-    /// Importing from Zotero (frame 04j).
-    zotero: Option<Box<crate::zotero_import::ZoteroImport>>,
-    /// The library's text search (frame 04n); started when the app keeps
-    /// its data, or by a demo.
-    library_search: Option<crate::library_search::SearchService>,
-    /// Search by meaning's engine and model, downloaded when asked
-    /// (frame 04o).
-    meaning: glyphst_embed::setup::Setup,
-    /// The `llama-server` path `meaning` was made with.
-    meaning_engine: (String, String, String),
     /// This computer (its GPU as the app draws with it), for the models
     /// that suit it.
     machine: glyphst_models::machine::Machine,
-    /// Its engine, once downloaded.
-    meaning_runtime: crate::meaning::MeaningRuntime,
-    /// The reranker's model (on the same engine) and its engine.
-    rerank: glyphst_embed::setup::Setup,
-    rerank_runtime: crate::meaning::RerankRuntime,
 }
 
 impl ReaderApp {
@@ -667,34 +596,6 @@ impl ReaderApp {
             ChatGptSubscription::start(user_settings.store(), move || ctx.request_repaint())
         };
         let (agent_bridge, agent_calls) = crate::ai_bridge::UiBridge::new(&cc.egui_ctx);
-        let prefs_engine = (
-            prefs.library.llama_server.clone(),
-            prefs.library.meaning_model.clone(),
-            prefs.library.rerank_model.clone(),
-        );
-        let meaning = if persist {
-            crate::meaning::setup(
-                Some(prefs.library.llama_server.as_str()),
-                &prefs.library.meaning_model,
-            )
-        } else {
-            // Screens show a state, never the user's downloads.
-            glyphst_embed::setup::Setup::showing(glyphst_embed::setup::SetupState::Offer {
-                kept: 0,
-                total: glyphst_embed::manifest::MODEL.size + 31_000_000,
-            })
-        };
-        let rerank = if persist {
-            crate::meaning::rerank_setup(
-                Some(prefs.library.llama_server.as_str()),
-                &prefs.library.rerank_model,
-            )
-        } else {
-            glyphst_embed::setup::Setup::showing(glyphst_embed::setup::SetupState::Offer {
-                kept: 0,
-                total: glyphst_embed::manifest::RERANKER.size,
-            })
-        };
         let mut app = Self {
             prefs,
             theme_applied: None,
@@ -708,7 +609,7 @@ impl ReaderApp {
             desktop_dark: None,
             system_theme: None,
             window_blur: WindowBlur::default(),
-            library: LibraryStore::load(),
+            library: ReaderStore::load(),
             tabs: Vec::new(),
             active: None,
             panes: Panes::default(),
@@ -740,24 +641,6 @@ impl ReaderApp {
             switcher_click: None,
             generations: Generations::default(),
             started: Instant::now(),
-            instance: if persist {
-                crate::instance::Instance::listen(&crate::instance::socket_path(), &cc.egui_ctx)
-                    .map_err(|error| log::info!("links from other apps go elsewhere: {error}"))
-                    .ok()
-            } else {
-                None
-            },
-            pending_links: launch
-                .urls
-                .iter()
-                .filter_map(|url| crate::links::parse_link(url))
-                .collect(),
-            link_handler: None,
-            neighbours_seen: None,
-            page_writer: Default::default(),
-            page_writing: Vec::new(),
-            page_topics: Vec::new(),
-            demo_vault: false,
             pads,
             pad_router: Router::default(),
             pad_keymap: Default::default(),
@@ -819,7 +702,6 @@ impl ReaderApp {
             agent_bridge,
             agent_calls,
             agent_documents: Default::default(),
-            search_index: Default::default(),
             agent_changes: Default::default(),
             mcp: None,
             mcp_tokens: HashMap::new(),
@@ -852,8 +734,6 @@ impl ReaderApp {
             wallpaper_loading: None,
             wallpaper_shown: None,
             was_focused: true,
-            library_size: None,
-            reading: Default::default(),
             keymap: Keymap::default(),
             pending_keys: keys::Pending::default(),
             palette: Palette::default(),
@@ -863,296 +743,9 @@ impl ReaderApp {
             gallery: launch.gallery.then(Default::default),
             page_return: None,
             covers: crate::covers::Covers::new(&cc.egui_ctx),
-            importer: crate::import::Importer::default(),
-            library_jobs: crate::library_jobs::LibraryJobs::new(&cc.egui_ctx),
-            library_jobs_settings: None,
-            vault_sync: crate::vault_sync::VaultSync::new(&cc.egui_ctx),
-            library_sync: crate::library_sync::LibrarySync::new(&cc.egui_ctx),
             nav: crate::nav::NavHistory::default(),
-            demo_library: false,
-            demo_adding: false,
-            demo_text: None,
-            sync_backed_up: false,
-            sidebar_card: Default::default(),
-            library_dialog: None,
-            folder_move: None,
-            work_adds: Vec::new(),
-            zotero: None,
-            library_search: None,
-            meaning_engine: prefs_engine,
-            meaning_runtime: Default::default(),
-            rerank,
-            rerank_runtime: Default::default(),
-            meaning,
         };
         app.rebuild_keymap();
-        if let Some(state) = &launch.library_demo {
-            app.demo_library = true;
-            // `outside`: the document open is not one of the library's;
-            // `outside-adding`: and it is being copied in (frames 02h).
-            let document = launch
-                .files
-                .first()
-                .map(PathBuf::as_path)
-                .filter(|_| !state.starts_with("outside"));
-            app.demo_adding = state == "outside-adding";
-            app.library = crate::library_demo::library(document);
-            // With a document the run shows it (its sidebar's item tab).
-            if launch.files.is_empty() {
-                app.open_library();
-            }
-            let mut demo_merge = None;
-            // Pages, related items and backlinks (04p, 04q, 04f).
-            if matches!(state.as_str(), "item" | "pages" | "page" | "page-cost")
-                && let Some((root, neighbours)) = crate::library_demo::knowledge(&mut app.library)
-            {
-                app.prefs.library.vault = Some(root.display().to_string());
-                app.demo_vault = true;
-                app.neighbours_seen = Some(std::sync::Arc::new(neighbours));
-            }
-            if let Some(Page::Library(tab)) = app.pages.last_mut() {
-                match state.as_str() {
-                    "pages" | "page-cost" => tab.view = crate::library_tab::View::Pages,
-                    "page" => tab.view = crate::library_tab::View::Page(1),
-                    "item" => {
-                        let id = crate::library_demo::first_item(&app.library);
-                        tab.view = id
-                            .and_then(|id| {
-                                app.library.collections_for_item(id).first().map(|c| c.id)
-                            })
-                            .map(crate::library_tab::View::Collection)
-                            .unwrap_or_default();
-                        tab.selected = id;
-                    }
-                    "history" => tab.view = crate::library_tab::View::History,
-                    "processing" => {
-                        if let Some((id, text)) = crate::library_demo::processing(&mut app.library)
-                        {
-                            tab.view = crate::library_tab::View::Recent;
-                            tab.selected = Some(id);
-                            app.demo_text = Some(text);
-                        }
-                    }
-                    search if search.starts_with("search") => {
-                        tab.filter = "multi-head attention".to_string();
-                        tab.selected = crate::library_demo::first_item(&app.library);
-                    }
-                    "duplicate" | "merged" => {
-                        let first = crate::library_demo::first_item(&app.library);
-                        let copy = crate::library_demo::duplicate(&mut app.library);
-                        tab.view = first
-                            .and_then(|id| {
-                                app.library.collections_for_item(id).first().map(|c| c.id)
-                            })
-                            .map(crate::library_tab::View::Collection)
-                            .unwrap_or_default();
-                        tab.selected = copy;
-                        if state == "merged" {
-                            demo_merge = first.zip(copy);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // The search reads the demo's index, partly read and paused.
-            // Search by meaning's card: hidden in plain search (04n), and
-            // as offered, downloading or stopped (04o).
-            use glyphst_embed::setup::{Phase, SetupError, SetupState};
-            app.prefs.library.meaning_offer_hidden = state == "search";
-            let (done, total) = (142_000_000, 341_000_000);
-            match state.as_str() {
-                "search-downloading" => {
-                    app.meaning = glyphst_embed::setup::Setup::showing(SetupState::Running {
-                        phase: Phase::Model,
-                        done,
-                        total,
-                        rate: 4_100_000.0,
-                        retry_in: None,
-                    });
-                }
-                "search-failed" => {
-                    app.meaning = glyphst_embed::setup::Setup::showing(SetupState::Failed {
-                        error: SetupError::Network("connection reset".to_string()),
-                        done,
-                        total,
-                    });
-                }
-                _ => {}
-            }
-            if state.starts_with("search")
-                && let Some(path) = crate::library_demo::search_index(&app.library)
-            {
-                match crate::library_search::SearchService::start(&path, &cc.egui_ctx) {
-                    Ok(mut service) => {
-                        service.set_paused(true);
-                        if state == "search" {
-                            service.set_reranker(Some(std::sync::Arc::new(
-                                crate::library_demo::DemoReranker,
-                            )));
-                        }
-                        app.search_index
-                            .set_service(Some((path, Some(service.tool_searcher()))));
-                        app.library_search = Some(service);
-                    }
-                    Err(error) => eprintln!("failed to start the demo search: {error:#}"),
-                }
-            }
-            // Merged as the item pane's `[ merge ]` does, toast and all.
-            if let Some((keep, absorb)) = demo_merge {
-                app.library_tab_action(
-                    crate::library_tab::LibraryTabAction::Merge { keep, absorb },
-                    &cc.egui_ctx,
-                );
-            }
-            // The sync's group as it stands with two other computers (07s).
-            if state.starts_with("sync") {
-                use crate::library_sync::{DeviceStatus, SyncStatus};
-                use std::time::{Duration, SystemTime};
-                let ago = |seconds| SystemTime::now().checked_sub(Duration::from_secs(seconds));
-                app.prefs.library.sync = crate::prefs::SyncMode::Folder;
-                let device = |name: &str, this, last: Option<SystemTime>, ahead| DeviceStatus {
-                    id: glyphst_sync::DeviceId::new(),
-                    name: name.to_string(),
-                    this,
-                    last_written: last,
-                    clock_ahead: ahead,
-                };
-                let mut status = SyncStatus {
-                    devices: vec![
-                        device("meowos", true, ago(120), None),
-                        device("laptop", false, ago(300), None),
-                        device(
-                            "studio",
-                            false,
-                            ago(90_000),
-                            Some(Duration::from_secs(7_200)),
-                        ),
-                    ],
-                    last_synced: ago(120),
-                    ..SyncStatus::default()
-                };
-                if state == "sync-conflicts" {
-                    status.parked = 1;
-                    status.conflicts = vec![
-                        "“Old draft” was deleted on another computer; its 2 highlights and notes here are no longer in the library.".to_string(),
-                    ];
-                    app.settings_window.show_conflicts = true;
-                }
-                // The forms, filled in, with a test's result each.
-                let remote = &mut app.prefs.library.sync_remote;
-                match state.as_str() {
-                    "sync-s3" => {
-                        app.prefs.library.sync = crate::prefs::SyncMode::S3;
-                        remote.s3_endpoint = "https://8a3f0c.r2.cloudflarestorage.com".to_string();
-                        remote.s3_region = "auto".to_string();
-                        remote.s3_bucket = "glyphst".to_string();
-                        remote.s3_prefix = "library/".to_string();
-                        remote.s3_key_id = "a51c0e7d9e2".to_string();
-                        app.settings_window.sync_secret = "secret-in-the-keychain".to_string();
-                        status.probe = Some(Ok(1_284));
-                    }
-                    "sync-webdav" => {
-                        app.prefs.library.sync = crate::prefs::SyncMode::WebDav;
-                        remote.webdav_url =
-                            "https://cloud.example.org/remote.php/dav/files/me/Glyphst".to_string();
-                        remote.webdav_user = "me".to_string();
-                        app.settings_window.sync_secret = "password".to_string();
-                        status.probe = Some(Err(
-                            "401 · the server refused the user or password".to_string()
-                        ));
-                        status.devices.clear();
-                        status.last_synced = None;
-                    }
-                    _ => {}
-                }
-                app.library_sync.show_status(status);
-            }
-            // Files opened from outside the library (04v).
-            if state == "history" {
-                let home = dirs::home_dir().unwrap_or_default();
-                let now = glyphst_library::current_timestamp();
-                let entries = [
-                    ("Downloads/2026_q3_report.pdf", 0, 15),
-                    ("Books/kubernetes-up-and-running.epub", 1, 4),
-                    ("Documents/teaching/slides-week-6.pdf", 3, 9),
-                    ("Downloads/invoice-2026-10.pdf", 4, 1),
-                    ("Documents/thesis/thesis-draft-v7.pdf", 7, 3),
-                    ("Downloads/rust-async-book.pdf", 8, 0),
-                ]
-                .into_iter()
-                .map(|(path, days, page)| glyphst_library::HistoryEntry {
-                    path: home.join(path),
-                    opened: now - days * 86_400,
-                    position: glyphst_library::DocumentPosition::fixed(0.0, 0.0, 1.0, page),
-                })
-                .collect();
-                if let Err(error) = app.library.replace_history_entries(entries) {
-                    eprintln!("no demo history: {error:#}");
-                }
-            }
-            app.library_dialog = match state.as_str() {
-                "backfill" => app.backfill_dialog(None),
-                "join" => Some(crate::library_dialogs::Dialog::JoinSynced {
-                    path: dirs::home_dir().unwrap_or_default().join("Sync/Glyphst"),
-                    computers: vec![
-                        (
-                            "laptop".to_string(),
-                            std::time::SystemTime::now()
-                                .checked_sub(std::time::Duration::from_secs(300)),
-                        ),
-                        (
-                            "studio".to_string(),
-                            std::time::SystemTime::now()
-                                .checked_sub(std::time::Duration::from_secs(90_000)),
-                        ),
-                    ],
-                    items: 128,
-                    linked: 9,
-                }),
-                "folder" => Some(crate::library_dialogs::Dialog::ChooseFolder {
-                    path: "~/Documents/Glyphst".to_string(),
-                    files: 128,
-                    bytes: 2_400_000_000,
-                    linked: 9,
-                    error: None,
-                }),
-                "identifier" => Some(crate::library_dialogs::Dialog::add_by_identifier(None)),
-                "page-cost" => {
-                    crate::knowledge::suggest_topics(&app.library, app.neighbours_seen.as_deref())
-                        .into_iter()
-                        .next()
-                        .and_then(|topic| {
-                            app.page_dialog(&crate::knowledge::PageAsk::Topic(topic))
-                                .map_err(|error| eprintln!("no page dialog: {error}"))
-                                .ok()
-                        })
-                }
-                _ => None,
-            };
-            if state.starts_with("zotero") {
-                let mut zotero = crate::zotero_import::ZoteroImport::with_data_dir(
-                    crate::library_demo::zotero_folder(),
-                    &cc.egui_ctx,
-                );
-                if state == "zotero-done" {
-                    // Into an empty library on disk (highlights need one),
-                    // so all of it is new.
-                    let folder = std::env::temp_dir()
-                        .join(format!("glyphst-zotero-target-{}", std::process::id()));
-                    let _ = std::fs::remove_dir_all(&folder);
-                    app.library = glyphst_library::LibraryStore::open_apart(
-                        folder.join("library.redb"),
-                        folder.join("files"),
-                    )
-                    .unwrap_or_else(|error| {
-                        eprintln!("failed to open the demo library: {error:#}");
-                        glyphst_library::LibraryStore::memory()
-                    });
-                    zotero.import_now(&app.library, &cc.egui_ctx);
-                }
-                app.zotero = Some(Box::new(zotero));
-            }
-        }
         if let Some(query) = launch.palette {
             app.palette.toggle();
             app.palette.query = query;
@@ -1317,18 +910,11 @@ impl ReaderApp {
                 tab.annotations = Annotations::load(&self.library, path);
                 self.next_tab_id += 1;
                 self.tabs.push(tab);
-                // A file from outside the library stays outside (it shows
-                // under history) until added.
-                if self.persist {
-                    let _ = self.library.mark_library_item_opened(path);
-                }
                 self.activate(Some(self.tabs.len() - 1));
-                let tab = &self.tabs[self.tabs.len() - 1];
-                let (page, pages) = (tab.current_page(), tab.layout.len());
+                let pages = self.tabs[self.tabs.len() - 1].layout.len();
                 self.prefs
                     .page_counts
                     .insert(path.display().to_string(), pages);
-                self.log_activity(ActivityKind::Open, path, format!("p.{}", page + 1), 0);
                 // Translate as I read: a PDF starts translating as it opens.
                 let is_pdf = path
                     .extension()
@@ -1510,402 +1096,6 @@ impl ReaderApp {
         self.page_focused = Some(index);
     }
 
-    /// The reading activity tab, at `day`.
-    pub(crate) fn open_activity(&mut self, day: Option<chrono::NaiveDate>) {
-        let index = self.open_page(Page::Activity(ActivityView::at(day)));
-        if let Some(Page::Activity(view)) = self.pages.get_mut(index)
-            && day.is_some()
-        {
-            view.select(day);
-        }
-    }
-
-    /// The library tab. The first time, it asks where the library should
-    /// live (frame 04k).
-    pub(crate) fn open_library(&mut self) {
-        self.open_page(Page::Library(Box::default()));
-        if self.persist
-            && !self.prefs.library.folder_asked
-            && !self.library.files_root_chosen()
-            && self.library.files_root().is_some()
-            && self.library_dialog.is_none()
-        {
-            self.library_dialog = Some(self.choose_folder_dialog());
-        }
-    }
-
-    /// Frame 04k with what a move would take.
-    /// Starts moving the library's files into `path` (04k's next step).
-    fn move_library_to(&mut self, path: &std::path::Path, ctx: &egui::Context) {
-        use crate::library_dialogs::Dialog;
-        match self.library.plan_files_move(path) {
-            Ok(plan) => {
-                self.library_dialog = Some(Dialog::Moving {
-                    done: 0,
-                    total: plan.files(),
-                });
-                self.folder_move = Some(crate::library_dialogs::FolderMove::start(plan, ctx));
-            }
-            Err(error) => match &mut self.library_dialog {
-                Some(Dialog::ChooseFolder { error: shown, .. }) => {
-                    *shown = Some(format!("{error:#}"));
-                }
-                _ => self
-                    .notices
-                    .push(format!("Could not move the library: {error:#}")),
-            },
-        }
-    }
-
-    /// What was kept about a file brought into the library (its place,
-    /// highlights, notes) moves to its copy, and its open tabs read the
-    /// copy from then on, in place: the page stays as it is, with no
-    /// reload, and its library slot draws its check.
-    fn adopt_imported(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        for (source, id) in self.importer.take_adopted() {
-            let Some(copy) = self
-                .library
-                .primary_attachment(id)
-                .map(|attachment| attachment.path.clone())
-            else {
-                continue;
-            };
-            let source = glyphst_library::normalize_path(&source);
-            if source == copy {
-                continue;
-            }
-            let open: Vec<usize> = (0..self.tabs.len())
-                .filter(|&index| self.tabs[index].path == source)
-                .collect();
-            // Saved first, so its last place moves too.
-            for &index in &open {
-                self.save_position(index, true);
-            }
-            if let Err(error) = self.library.adopt_document_path(&source, &copy) {
-                self.notices.push(format!(
-                    "Could not carry the file's highlights over: {error:#}"
-                ));
-            }
-            self.rekey_book(&source, &copy);
-            let modified = std::fs::metadata(&copy)
-                .and_then(|metadata| metadata.modified())
-                .ok();
-            for index in open {
-                let tab = &mut self.tabs[index];
-                tab.path.clone_from(&copy);
-                // Else the copy's own time reads as a change and reloads it.
-                tab.modified = modified;
-                tab.annotations = Annotations::load(&self.library, &copy);
-                self.chrome.adding.remove(&tab.id);
-                self.chrome.added.insert(tab.id, now);
-            }
-        }
-        if !self.importer.is_running() {
-            self.chrome.adding.clear();
-        }
-    }
-
-    /// The choices kept by a book's path (effects, page count) follow it
-    /// to `to`.
-    fn rekey_book(&mut self, from: &Path, to: &Path) {
-        let (from, to) = (from.display().to_string(), to.display().to_string());
-        if let Some(effects) = self.prefs.books.remove(&from) {
-            self.prefs.books.entry(to.clone()).or_insert(effects);
-        }
-        if let Some(count) = self.prefs.page_counts.remove(&from) {
-            self.prefs.page_counts.entry(to).or_insert(count);
-        }
-    }
-
-    /// Copies the database aside the first time the library syncs.
-    fn sync_backup(&mut self) {
-        if !self.persist {
-            return;
-        }
-        match self.library.backup_before_sync() {
-            Ok(Some(copy)) => log::info!("library copied aside to {}", copy.display()),
-            Ok(None) => {}
-            Err(error) => self.notices.push(format!(
-                "Could not copy the library aside before syncing: {error:#}"
-            )),
-        }
-    }
-
-    fn choose_folder_dialog(&self) -> crate::library_dialogs::Dialog {
-        let attachments = self.library.library_attachments();
-        let managed = attachments.iter().filter(|a| !a.is_linked());
-        crate::library_dialogs::Dialog::ChooseFolder {
-            path: "~/Documents/Glyphst".to_string(),
-            files: managed.clone().count(),
-            bytes: managed.map(|attachment| attachment.file_size).sum(),
-            linked: attachments.iter().filter(|a| a.is_linked()).count(),
-            error: None,
-        }
-    }
-
-    /// Frame 04h: the items without an AI pass (of `only`, when given) and
-    /// what it would take.
-    fn backfill_dialog(
-        &self,
-        only: Option<&[glyphst_library::DocumentId]>,
-    ) -> Option<crate::library_dialogs::Dialog> {
-        let settings = self.user_settings.get()?;
-        let model = settings.ai.resolved_library()?;
-        let items = self
-            .library
-            .library_items()
-            .iter()
-            .filter(|item| {
-                item.trashed_at.is_none()
-                    && self.library.item_enrichment(item.id).is_none()
-                    && only.is_none_or(|only| only.contains(&item.id))
-            })
-            .collect::<Vec<_>>();
-        let (tokens_in, tokens_out) = crate::library_jobs::enrich_estimate(&self.library, &items);
-        Some(crate::library_dialogs::Dialog::Backfill {
-            items: items.iter().map(|item| item.id).collect(),
-            model: model.model,
-            tokens_in,
-            tokens_out,
-            create_tags: self.prefs.library.ai_create_tags,
-            suggest_collections: self.prefs.library.suggest_collections,
-        })
-    }
-
-    /// Shows the library's dialog, follows a move and adds works found by
-    /// identifier.
-    fn library_dialogs(&mut self, ctx: &egui::Context) {
-        use crate::library_dialogs::{Dialog, DialogAction, MoveEvent};
-        if let Some(moving) = &self.folder_move {
-            let plan = moving.plan.clone();
-            for event in moving.events() {
-                match event {
-                    MoveEvent::Copied(done, total) => {
-                        self.library_dialog = Some(Dialog::Moving { done, total });
-                    }
-                    MoveEvent::Done(result) => {
-                        if plan.copies_linked() {
-                            let outcome = result
-                                .map_err(anyhow::Error::msg)
-                                .and_then(|()| self.library.commit_copy_linked(&plan));
-                            match outcome {
-                                Ok(copied) => self.notices.push(format!(
-                                    "Copied {copied} linked files into the library folder; the originals are where they were."
-                                )),
-                                Err(error) => self.notices.push(format!(
-                                    "The linked files stay linked: {error:#}"
-                                )),
-                            }
-                        } else {
-                            let outcome = result
-                                .map_err(anyhow::Error::msg)
-                                .and_then(|()| self.library.commit_files_move(&plan));
-                            match outcome {
-                                Ok(moved) => self.notices.push(format!(
-                                    "The library is in {} ({} files).",
-                                    plan.new_root().display(),
-                                    moved.files
-                                )),
-                                Err(error) => self
-                                    .notices
-                                    .push(format!("The library stayed where it was: {error:#}")),
-                            }
-                        }
-                        self.prefs.library.folder_asked = true;
-                        self.library_dialog = None;
-                    }
-                }
-            }
-            if self.library_dialog.is_none() {
-                self.folder_move = None;
-            }
-        }
-        let mut finished = Vec::new();
-        for (index, add) in self.work_adds.iter().enumerate() {
-            if let Some(ready) = add.take() {
-                finished.push((index, ready));
-            }
-        }
-        for (index, (work, prepared)) in finished.into_iter().rev() {
-            self.work_adds.remove(index);
-            if let Err(error) = self.add_work(*work, prepared) {
-                self.notices.push(format!("Could not add it: {error:#}"));
-            }
-        }
-        if self.zotero.is_some() {
-            self.zotero_dialog(ctx);
-            return;
-        }
-        let Some(dialog) = &mut self.library_dialog else {
-            return;
-        };
-        let (action, close) = dialog.show(ctx, &self.library);
-        // What the backfill dialog's options were set to stays.
-        if let Dialog::Backfill {
-            create_tags,
-            suggest_collections,
-            ..
-        } = dialog
-        {
-            self.prefs.library.ai_create_tags = *create_tags;
-            self.prefs.library.suggest_collections = *suggest_collections;
-        }
-        if close {
-            self.library_dialog = None;
-        }
-        let result = match action {
-            None => Ok(()),
-            Some(DialogAction::Enrich(items)) => self
-                .library
-                .enqueue_library_jobs(
-                    &items,
-                    glyphst_library::LibraryJobKind::Enrich,
-                    glyphst_library::LibraryJobOrigin::Backfill,
-                    false,
-                )
-                .map(|_| ()),
-            Some(DialogAction::LaterFolder) => {
-                self.prefs.library.folder_asked = true;
-                Ok(())
-            }
-            // Other computers sync this folder: joining them is asked (04t).
-            Some(DialogAction::UseFolder(path))
-                if !crate::library_sync::computers_in(&path, self.library.sync_device())
-                    .is_empty() =>
-            {
-                let attachments = self.library.library_attachments();
-                self.library_dialog = Some(Dialog::JoinSynced {
-                    computers: crate::library_sync::computers_in(&path, self.library.sync_device()),
-                    items: self.library.library_items().len(),
-                    linked: attachments.iter().filter(|a| a.is_linked()).count(),
-                    path,
-                });
-                Ok(())
-            }
-            Some(DialogAction::JoinFolder(path)) => {
-                self.prefs.library.sync = crate::prefs::SyncMode::Folder;
-                self.sync_backup();
-                self.move_library_to(&path, ctx);
-                Ok(())
-            }
-            Some(DialogAction::UseFolder(path)) => {
-                self.move_library_to(&path, ctx);
-                Ok(())
-            }
-            Some(DialogAction::StopMove) => {
-                if let Some(moving) = &self.folder_move {
-                    moving.stop();
-                }
-                Ok(())
-            }
-            Some(DialogAction::WritePage(job)) => {
-                self.start_page(*job, ctx);
-                Ok(())
-            }
-            Some(DialogAction::AddWork(work)) => {
-                self.work_adds.push(crate::library_dialogs::WorkAdd::start(
-                    *work,
-                    self.library.files_root().map(std::path::Path::to_path_buf),
-                    ctx,
-                ));
-                Ok(())
-            }
-        };
-        if let Err(error) = result {
-            self.notices.push(format!("{error:#}"));
-        }
-    }
-
-    /// Frame 04j, and what it asks when it closes.
-    fn zotero_dialog(&mut self, ctx: &egui::Context) {
-        use crate::zotero_import::ZoteroAction;
-        let Some(zotero) = &mut self.zotero else {
-            return;
-        };
-        let vault = self
-            .prefs
-            .library
-            .vault_root(self.library.files_root(), self.library.files_root_chosen());
-        let (action, close) = zotero.show(ctx, &mut self.library, vault.as_deref());
-        if close {
-            self.zotero = None;
-        }
-        match action {
-            None => {}
-            Some(ZoteroAction::OpenLibrary) => self.open_library(),
-            Some(ZoteroAction::Enrich(items)) => match self.backfill_dialog(Some(&items)) {
-                Some(dialog) => self.library_dialog = Some(dialog),
-                None => self
-                    .notices
-                    .push("Choose a library model in Settings › AI first.".to_string()),
-            },
-            Some(ZoteroAction::SaveReport(text)) => {
-                let folder = vault
-                    .clone()
-                    .or_else(|| self.library.files_root().map(std::path::Path::to_path_buf));
-                let saved = folder.map(|folder| {
-                    let path = folder.join("zotero import.md");
-                    std::fs::create_dir_all(&folder)
-                        .and_then(|()| std::fs::write(&path, &text))
-                        .map(|()| path)
-                });
-                self.notices.push(match saved {
-                    Some(Ok(path)) => format!("The report is in {}.", path.display()),
-                    Some(Err(error)) => format!("Could not save the report: {error}"),
-                    None => "There is no library folder to save the report in.".to_string(),
-                });
-            }
-        }
-    }
-
-    /// Adds a work found by its identifier: with its PDF when one was
-    /// downloaded, else without a file; its metadata from the catalogue.
-    fn add_work(
-        &mut self,
-        work: glyphst_metadata::WorkMetadata,
-        prepared: Result<Option<glyphst_library::PreparedManagedImport>, String>,
-    ) -> anyhow::Result<()> {
-        let prepared = prepared.unwrap_or_else(|error| {
-            self.notices.push(format!(
-                "The PDF could not be downloaded ({error}); added without it."
-            ));
-            None
-        });
-        let metadata = glyphst_library::LibraryItemMetadata {
-            title: work.title.clone(),
-            ..Default::default()
-        };
-        let id = match prepared {
-            Some(prepared) => {
-                match self
-                    .library
-                    .finalize_managed_import(prepared, metadata, None)?
-                {
-                    glyphst_library::LibraryImportOutcome::Added(id)
-                    | glyphst_library::LibraryImportOutcome::Duplicate(id)
-                    | glyphst_library::LibraryImportOutcome::DuplicateInTrash(id) => id,
-                }
-            }
-            None => self.library.add_metadata_item(metadata, None)?,
-        };
-        let recognized = glyphst_metadata::Recognized {
-            work: Some(work),
-            ..Default::default()
-        };
-        crate::library_jobs::apply_metadata(&mut self.library, id, &recognized);
-        if self.prefs.library.enrich_new {
-            self.library.enqueue_library_jobs(
-                &[id],
-                glyphst_library::LibraryJobKind::Enrich,
-                glyphst_library::LibraryJobOrigin::Manual,
-                false,
-            )?;
-        }
-        self.notices.push("Added to the library.".to_string());
-        Ok(())
-    }
-
     /// Closes page tab `index`; when it was shown, the document shown
     /// before it comes back (or home).
     pub(crate) fn close_page(&mut self, index: usize) {
@@ -1927,58 +1117,10 @@ impl ReaderApp {
 
     /// Draws page tab `index` and does what it asks.
     fn show_page(&mut self, ui: &mut egui::Ui, index: usize, ctx: &egui::Context) {
-        let meaning = self.meaning_card();
-        let progress = if matches!(self.pages.get(index), Some(Page::Library(_))) {
-            self.library_progress()
-        } else {
-            Default::default()
-        };
-        let docs = || crate::home::documents(&self.library, &self.prefs.page_counts);
         match &mut self.pages[index] {
             Page::Keymap(page) => {
                 if page.show(ui, &mut self.prefs, &self.keymap, &self.pad_keymap) {
                     self.rebuild_keymap();
-                }
-            }
-            Page::Activity(view) => {
-                let docs = docs();
-                if let Some(ActivityAction::Open(path)) = view.ui(ui, &self.library, &docs) {
-                    self.open(&path, ctx, None);
-                }
-            }
-            Page::Library(tab) => {
-                let docs = docs();
-                let hidden_columns = self.prefs.library.hidden_columns.clone();
-                let vault = self
-                    .prefs
-                    .library
-                    .vault_root(self.library.files_root(), self.library.files_root_chosen());
-                let vault_index = self.vault_sync.index();
-                if tab.view == crate::library_tab::View::Pages {
-                    self.page_topics = crate::knowledge::suggest_topics(
-                        &self.library,
-                        self.neighbours_seen.as_deref(),
-                    );
-                }
-                let action = tab.ui(
-                    ui,
-                    crate::library_tab::TabContext {
-                        library: &self.library,
-                        covers: &mut self.covers,
-                        docs: &docs,
-                        vault: vault.as_deref(),
-                        import: self.importer.progress(),
-                        search: self.library_search.as_mut(),
-                        meaning,
-                        vault_index: Some(&vault_index),
-                        topics: &self.page_topics,
-                        writing: &self.page_writing,
-                        hidden_columns: &hidden_columns,
-                        progress: &progress,
-                    },
-                );
-                if let Some(action) = action {
-                    self.library_tab_action(action, ctx);
                 }
             }
             Page::NewTab(launcher) => {
@@ -2003,432 +1145,10 @@ impl ReaderApp {
                     }
                     Some(LauncherAction::OpenDialog) => self.pickers.open_documents(ctx),
                     Some(LauncherAction::Home) => self.activate(None),
-                    Some(LauncherAction::Activity) => self.open_activity(None),
-                    Some(LauncherAction::Library) => self.open_library(),
                     None => {}
                 }
             }
         }
-    }
-
-    /// Does what the library tab asked.
-    fn library_tab_action(
-        &mut self,
-        action: crate::library_tab::LibraryTabAction,
-        ctx: &egui::Context,
-    ) {
-        use crate::library_tab::LibraryTabAction as Action;
-        let result = match action {
-            Action::Open(path) => {
-                self.open(&path, ctx, None);
-                Ok(())
-            }
-            Action::Ask { item, path } => {
-                if let Some(path) = &path {
-                    self.open(path, ctx, None);
-                }
-                if !self.assistant.open {
-                    self.toggle_assistant();
-                }
-                self.assistant.ask_about(item, &self.library);
-                Ok(())
-            }
-            Action::Enrich(id) => {
-                let queued = self.library.library_jobs().iter().any(|job| {
-                    job.item_id == id
-                        && job.kind == glyphst_library::LibraryJobKind::Enrich
-                        && !matches!(job.state, glyphst_library::LibraryJobState::Failed { .. })
-                });
-                if queued {
-                    self.notices.push("Already being summarised.");
-                }
-                self.library
-                    .enqueue_library_jobs(
-                        &[id],
-                        glyphst_library::LibraryJobKind::Enrich,
-                        glyphst_library::LibraryJobOrigin::Manual,
-                        true,
-                    )
-                    .map(|_| ())
-            }
-            Action::LookUp(id) => self
-                .library
-                .enqueue_library_jobs(
-                    &[id],
-                    glyphst_library::LibraryJobKind::Metadata,
-                    glyphst_library::LibraryJobOrigin::Manual,
-                    true,
-                )
-                .map(|_| ()),
-            Action::Accept(id, target) => self.library.accept_assignment(id, &target),
-            Action::Reject(id, target) => self.library.reject_assignment(id, &target),
-            Action::OpenNote(path) => {
-                ctx.open_url(egui::OpenUrl::new_tab(format!("file://{}", path.display())));
-                Ok(())
-            }
-            Action::AddOpened(paths) => {
-                if self.persist {
-                    self.importer.start(
-                        &self.library,
-                        paths,
-                        crate::prefs::ImportMode::Copy,
-                        None,
-                        false,
-                        ctx,
-                    );
-                }
-                Ok(())
-            }
-            Action::OpenDialog => {
-                self.pickers.open_documents(ctx);
-                Ok(())
-            }
-            Action::ShowInLibrary(id) => {
-                self.open_library();
-                if let Some(Page::Library(tab)) = self
-                    .page_focused
-                    .and_then(|index| self.pages.get_mut(index))
-                {
-                    tab.view = crate::library_tab::View::All;
-                    tab.selected = Some(id);
-                }
-                Ok(())
-            }
-            Action::WritePage(ask) => {
-                match self.page_dialog(&ask) {
-                    Ok(dialog) => self.library_dialog = Some(dialog),
-                    Err(error) => self.notices.push(error),
-                }
-                Ok(())
-            }
-            Action::DismissTopic(key) => self.library.dismiss_topic(&key),
-            Action::KeepPage(id) => crate::page_writer::keep(&mut self.library, id),
-            Action::UndoPage(id) => match self.vault_root() {
-                Some(root) => crate::page_writer::undo(&mut self.library, &root, id),
-                None => Err(anyhow::anyhow!("there is no vault")),
-            },
-            Action::ShowPage(id) => {
-                self.show_concept_page(id);
-                Ok(())
-            }
-            Action::AcceptRelated(a, b) => self.library.accept_related(a, b),
-            Action::RejectRelated(a, b) => self.library.reject_related(a, b),
-            Action::AddRelated(a, b) => self.library.add_related_pairs(&[(a, b)]).map(|_| ()),
-            Action::RemoveRelated(a, b) => self.library.remove_related(a, b),
-            Action::CancelImport => {
-                if self.importer.is_running() {
-                    self.importer.cancel();
-                } else {
-                    self.importer.dismiss();
-                }
-                Ok(())
-            }
-            Action::AddTag(id, name) => {
-                let mut names = self
-                    .library
-                    .tags_for_item(id)
-                    .into_iter()
-                    .map(|known| known.name.clone())
-                    .collect::<Vec<_>>();
-                names.push(name);
-                self.library.set_item_tag_names(id, &names)
-            }
-            Action::RemoveTag(id, tag) => {
-                use glyphst_library::{AssignmentTarget, TagOwner};
-                if self.library.tag_owner(id, tag) == TagOwner::Ai {
-                    // Never added again.
-                    self.library
-                        .reject_assignment(id, &AssignmentTarget::Tag(tag))
-                } else {
-                    let names = self
-                        .library
-                        .tags_for_item(id)
-                        .into_iter()
-                        .filter(|known| known.id != tag)
-                        .map(|known| known.name.clone())
-                        .collect::<Vec<_>>();
-                    self.library.set_item_tag_names(id, &names)
-                }
-            }
-            Action::RenameTag(tag, name) => self.library.rename_library_tag(tag, &name).map(|_| ()),
-            Action::DeleteTag(tag) => self.library.delete_library_tag(tag).map(|_| ()),
-            Action::AddToCollection(ids, collection) => self
-                .library
-                .add_items_to_collection(&ids, collection)
-                .map(|_| ()),
-            Action::RemoveFromCollection(id, collection) => self
-                .library
-                .remove_items_from_collection(&[id], collection)
-                .map(|_| ()),
-            Action::NewCollection { parent, name, item } => self
-                .library
-                .create_library_collection(parent, &name)
-                .and_then(|collection| match item {
-                    Some(item) => self
-                        .library
-                        .add_items_to_collection(&[item], collection)
-                        .map(|_| ()),
-                    None => Ok(()),
-                }),
-            Action::RenameCollection(collection, name) => {
-                self.library.rename_library_collection(collection, &name)
-            }
-            Action::DeleteCollection(collection) => self
-                .library
-                .delete_library_collection(collection)
-                .map(|_| ()),
-            Action::Trash(id) => self.library.trash_library_items(&[id]).map(|_| ()),
-            Action::Restore(id) => self.library.restore_library_items(&[id]).map(|_| ()),
-            Action::DeleteForever(id) => self
-                .library
-                .permanently_delete_library_items(&[id])
-                .map(|_| ()),
-            Action::ShowFile(path) => {
-                let folder = path.parent().unwrap_or(&path).to_path_buf();
-                crate::effects_page::open_folder(&folder).map_err(anyhow::Error::from)
-            }
-            Action::ForgetOpened(path) => self.library.remove_history_entries(&[path]).map(|_| ()),
-            Action::HideColumns(hidden) => {
-                self.prefs.library.hidden_columns = hidden;
-                Ok(())
-            }
-            Action::KeepBoth(a, b) => self.library.mark_distinct(a, b),
-            Action::Merge { keep, absorb } => {
-                self.library.merge_library_items(keep, absorb).map(|edit| {
-                    let title = self
-                        .library
-                        .library_item(keep)
-                        .map(|item| item.title.clone())
-                        .unwrap_or_default();
-                    // `merged into “…” [ undo ]` (frame 04m).
-                    self.notices.push_with(
-                        format!("merged into “{title}”"),
-                        glyphst_ui::overlay::Tone::Ok,
-                        Some("undo"),
-                    );
-                    self.toast_undo = Some(ToastUndo::Merge(Box::new(edit)));
-                })
-            }
-            Action::TagColor(tag, color) => self.library.set_tag_color(tag, color),
-            Action::OpenAt {
-                path,
-                page,
-                anchor,
-                query,
-            } => {
-                if let Some(query) = query
-                    && self.prefs.library.learn_from_opened
-                    && self.persist
-                    && let Some(search) = &self.library_search
-                    && let Err(error) = search.record_opened(&query, &path, page)
-                {
-                    log::warn!("could not keep the search opened: {error:#}");
-                }
-                self.open(&path, ctx, Some(page));
-                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
-                    tab.go_to_passage(page, anchor);
-                }
-                Ok(())
-            }
-            Action::Meaning(action) => {
-                self.meaning_action(action, ctx);
-                Ok(())
-            }
-            Action::AskLibrary(words) => {
-                // A new conversation about the library, the question ready
-                // to edit (frame 05 · ask the library).
-                if !self.assistant.open {
-                    self.toggle_assistant();
-                }
-                self.assistant.new_session();
-                self.assistant.compose(
-                    ctx,
-                    crate::ai_editor::Draft::plain(format!(
-                        "What does my library say about {words}?"
-                    )),
-                );
-                Ok(())
-            }
-            Action::AddByIdentifier => {
-                let mailto = Some(self.prefs.library.contact_email.trim().to_string())
-                    .filter(|address| !address.is_empty());
-                self.library_dialog =
-                    Some(crate::library_dialogs::Dialog::add_by_identifier(mailto));
-                Ok(())
-            }
-            Action::Backfill => {
-                match self.backfill_dialog(None) {
-                    Some(dialog) => self.library_dialog = Some(dialog),
-                    None => self
-                        .notices
-                        .push("Choose a library model in Settings › AI first.".to_string()),
-                }
-                Ok(())
-            }
-            Action::ImportZotero => {
-                if self.zotero.is_none() {
-                    self.zotero = Some(Box::new(crate::zotero_import::ZoteroImport::new(ctx)));
-                }
-                Ok(())
-            }
-        };
-        if let Err(error) = result {
-            self.notices.push(format!("{error:#}"));
-        }
-    }
-
-    /// Search by meaning's card for the search results: hidden once
-    /// declined (unless a download is under way) and once it is on.
-    fn meaning_card(&self) -> Option<crate::meaning::MeaningCard> {
-        use crate::meaning::MeaningCard;
-        let card = crate::meaning::with_engine(
-            crate::meaning::card(&self.meaning.state()),
-            &self.meaning_runtime.status(),
-        );
-        match card {
-            MeaningCard::Ready | MeaningCard::OnCpu => None,
-            MeaningCard::Offer { kept: 0, .. } if self.prefs.library.meaning_offer_hidden => None,
-            card => Some(card),
-        }
-    }
-
-    /// Does what the reranker's row asked: downloading it turns it on.
-    fn rerank_action(&mut self, action: crate::meaning::MeaningAction, ctx: &egui::Context) {
-        use crate::meaning::MeaningAction;
-        match action {
-            MeaningAction::Download if self.rerank.is_ready() => self.rerank_runtime.retry(),
-            MeaningAction::Download => {
-                self.prefs.library.rerank = true;
-                let ctx = ctx.clone();
-                self.rerank.start(move || ctx.request_repaint());
-            }
-            MeaningAction::Pause => self.rerank.pause(),
-            MeaningAction::Discard => self.rerank.discard(),
-            MeaningAction::NotNow | MeaningAction::Settings => {}
-        }
-    }
-
-    /// Does what search by meaning's card or row asked.
-    pub(crate) fn meaning_action(
-        &mut self,
-        action: crate::meaning::MeaningAction,
-        ctx: &egui::Context,
-    ) {
-        use crate::meaning::MeaningAction;
-        match action {
-            // Download, resume, retry: or, downloaded, start the engine again.
-            MeaningAction::Download if self.meaning.is_ready() => self.meaning_runtime.retry(),
-            MeaningAction::Download => {
-                let ctx = ctx.clone();
-                self.meaning.start(move || ctx.request_repaint());
-            }
-            MeaningAction::Pause => self.meaning.pause(),
-            MeaningAction::Discard => self.meaning.discard(),
-            MeaningAction::NotNow => self.prefs.library.meaning_offer_hidden = true,
-            MeaningAction::Settings => {
-                self.settings_window
-                    .show_section(crate::settings_window::Section::Library);
-                self.settings_window.scroll_to = Some("search".to_string());
-            }
-        }
-    }
-
-    /// Opens what a `glyphst://` link names: a passage the index knows, or
-    /// an item at a page.
-    /// Shows concept page `id` in the library tab.
-    fn show_concept_page(&mut self, id: u64) {
-        self.open_library();
-        if let Some(Page::Library(tab)) = self
-            .page_focused
-            .and_then(|index| self.pages.get_mut(index))
-        {
-            tab.view = crate::library_tab::View::Page(id);
-            tab.selected = None;
-        }
-    }
-
-    /// Opens a `glyphst://` link: a passage, an item, or a concept page.
-    fn follow_link(&mut self, link: crate::links::Link, ctx: &egui::Context) {
-        match link {
-            crate::links::Link::Open(link) => {
-                if let Err(error) = self.open_link(link, ctx) {
-                    self.notices.push(error);
-                }
-            }
-            crate::links::Link::Page(id) => self.show_concept_page(id),
-        }
-    }
-
-    pub(crate) fn open_link(
-        &mut self,
-        link: crate::links::OpenLink,
-        ctx: &egui::Context,
-    ) -> Result<String, String> {
-        // A uid is the same on every computer; a local number only here.
-        let item = match link.uid {
-            Some(uid) => Some(
-                self.library
-                    .sync_local(glyphst_library::SyncKind::Item, uuid::Uuid::from_u128(uid))
-                    .ok_or("that item is not in this library (yet)")?,
-            ),
-            None => link.item,
-        }
-        .map(|item| {
-            self.library
-                .resolve_item_id(glyphst_library::DocumentId(item))
-        });
-        let passage = link
-            .chunk
-            .and_then(|chunk| self.library_search.as_mut()?.locate(chunk))
-            // A chunk of another computer's index is only taken when this
-            // one's has it in the same item.
-            .filter(|chunk| {
-                link.uid.is_none()
-                    || item.is_some_and(|item| {
-                        self.library
-                            .library_item_for_path(&chunk.path)
-                            .is_some_and(|found| found.id == item)
-                    })
-            });
-        let (path, page, anchor) = match passage {
-            Some(chunk) => (
-                chunk.path.clone(),
-                chunk.page,
-                Some(glyphst_core::SemanticTextAnchor::new(
-                    chunk.doc_offset,
-                    chunk.quote,
-                    chunk.prefix,
-                    chunk.suffix,
-                )),
-            ),
-            None => {
-                let id = item.ok_or("that passage is not in the index any more")?;
-                let attachment = self
-                    .library
-                    .primary_attachment(id)
-                    .ok_or_else(|| format!("lib_{} has no file to open", id.0))?;
-                (
-                    attachment.path.clone(),
-                    link.page.unwrap_or(1).saturating_sub(1),
-                    None,
-                )
-            }
-        };
-        let title = self
-            .library
-            .library_item_for_path(&path)
-            .map(|item| item.title.clone())
-            .unwrap_or_else(|| path.display().to_string());
-        self.library_tab_action(
-            crate::library_tab::LibraryTabAction::OpenAt {
-                path,
-                page,
-                anchor,
-                query: None,
-            },
-            ctx,
-        );
-        Ok(format!("Showing \"{title}\" at page {}.", page + 1))
     }
 
     /// Focuses the pane showing tab `id`, without a transition.
@@ -2696,15 +1416,8 @@ impl ReaderApp {
                 .add_note(&path, color, rects, quote, "")
                 .map(|n| AnnotationId::Note(n.id)),
         };
-        let page = selection.pages().next().unwrap_or(0);
         match created {
             Ok(id) => {
-                let kind = if note {
-                    ActivityKind::Note
-                } else {
-                    ActivityKind::Highlight
-                };
-                self.log_activity(kind, &path, format!("p.{}", page + 1), 0);
                 self.tabs[active].selection = None;
                 self.reload_annotations(active);
                 if note {
@@ -2826,11 +1539,7 @@ impl ReaderApp {
         };
         let tab = &self.tabs[active];
         let (path, position, title) = (tab.path.clone(), tab.position(), tab.words_at_top(8));
-        let page = position.page.max(1);
         let result = self.library.add_bookmark(&path, title, position);
-        if result.is_ok() {
-            self.log_activity(ActivityKind::Bookmark, &path, format!("p.{page}"), 0);
-        }
         self.after_edit(result.map(|_| true));
         true
     }
@@ -2997,40 +1706,10 @@ impl ReaderApp {
         }
     }
 
-    /// Adds an event to the activity log; a failure is only reported.
-    /// Scripted runs leave the log alone.
-    /// Logs a span of reading: to the activity log, and as a reading
-    /// session for the heatmaps.
-    fn log_reading(&mut self, read: crate::reading_clock::Read) {
-        self.log_activity(ActivityKind::Read, &read.path, String::new(), read.seconds);
-        if self.persist
-            && let Err(error) =
-                self.library
-                    .record_reading(&read.path, read.start, read.seconds, read.pages)
-        {
-            log::warn!("could not record reading: {error:#}");
-        }
-    }
-
-    pub(crate) fn log_activity(
-        &mut self,
-        kind: ActivityKind,
-        path: &std::path::Path,
-        detail: String,
-        seconds: u64,
-    ) {
-        if !self.persist {
-            return;
-        }
-        if let Err(error) = self.library.record_activity(kind, path, detail, seconds) {
-            log::warn!("could not log activity: {error:#}");
-        }
-    }
-
     /// When the document of tab `active` was last opened, as the
     /// document card writes it.
     pub(crate) fn opened_label(&self, active: usize) -> Option<String> {
-        let path = glyphst_library::normalize_path(&self.tabs[active].path);
+        let path = glyphst_store::normalize_path(&self.tabs[active].path);
         self.library
             .history_entries()
             .iter()
@@ -3291,10 +1970,7 @@ impl ReaderApp {
         );
         match started {
             Ok(session) => {
-                let detail = format!("→ {}", session.target.to_lowercase());
-                let path = self.tabs[active].path.clone();
                 self.tabs[active].translation = Some(session);
-                self.log_activity(ActivityKind::Translate, &path, detail, 0);
                 self.prefs.show_sidebar = true;
                 self.prefs.sidebar = SidebarTab::Translation;
             }
@@ -3526,11 +2202,6 @@ impl ReaderApp {
         let Some(ask) = self.ask_context() else {
             return;
         };
-        if let Some(active) = self.active {
-            let question: String = draft.prompt().0.chars().take(48).collect();
-            let path = self.tabs[active].path.clone();
-            self.log_activity(ActivityKind::Ask, &path, question, 0);
-        }
         let Some(settings) = self.user_settings.get().cloned() else {
             self.assistant.error =
                 Some("Your AI settings are still loading; try again in a moment.".into());
@@ -3551,18 +2222,9 @@ impl ReaderApp {
             .send(draft, ask, tools, external, &settings, ctx);
     }
 
-    /// What a question knows about the active document; with none open, a
-    /// question about the library.
+    /// What a question knows about the active document.
     fn ask_context(&self) -> Option<AskContext> {
-        let Some(active) = self.active else {
-            let items = self
-                .library
-                .library_items()
-                .iter()
-                .filter(|item| item.trashed_at.is_none())
-                .count();
-            return Some(AskContext::library(items, Vec::new()));
-        };
+        let active = self.active?;
         let tab = &self.tabs[active];
         let current_page = tab.current_page();
         let others = self
@@ -3595,7 +2257,6 @@ impl ReaderApp {
             current_page,
             page_text: tab.text.get(current_page).map(|text| text.plain_text()),
             selection: tab.selected_text(),
-            library: None,
         })
     }
 
@@ -3982,13 +2643,7 @@ impl ReaderApp {
                 .pages
                 .iter()
                 .map(|page| match page {
-                    Page::Library(tab) => SessionPage::Library {
-                        view: tab.view,
-                        filter: tab.filter.clone(),
-                        selected: tab.selected,
-                    },
                     Page::Keymap(_) => SessionPage::Keymap,
-                    Page::Activity(_) => SessionPage::Activity,
                     Page::NewTab(_) => SessionPage::NewTab,
                 })
                 .collect(),
@@ -3996,31 +2651,7 @@ impl ReaderApp {
         }
     }
 
-    /// How far the library is with each paper, this frame (04w).
-    pub(crate) fn library_progress(&self) -> crate::library_tab::progress::Progress {
-        use crate::library_tab::progress::{Progress, Summaries};
-        if let Some(text) = &self.demo_text {
-            return Progress::new(&self.library, Some(text.clone()), true, Summaries::On);
-        }
-        let model = self
-            .user_settings
-            .get()
-            .and_then(|settings| settings.ai.resolved_library());
-        let summaries = if model.is_none() {
-            Summaries::NoModel
-        } else if self.library_jobs.is_paused() {
-            Summaries::Paused
-        } else {
-            Summaries::On
-        };
-        let (text, meaning) = match &self.library_search {
-            Some(search) => (Some(search.item_states()), search.status().meaning),
-            None => (None, false),
-        };
-        Progress::new(&self.library, text, meaning, summaries)
-    }
-
-    /// Where the user is: the document, library view or page shown.
+    /// Where the user is: the document or page shown.
     fn location(&self) -> crate::nav::Location {
         use crate::nav::{Location, PageKind};
         if let Some(active) = self.active {
@@ -4031,13 +2662,7 @@ impl ReaderApp {
             };
         }
         match self.page_focused.and_then(|index| self.pages.get(index)) {
-            Some(Page::Library(tab)) => Location::Library {
-                view: tab.view,
-                filter: tab.filter.clone(),
-                selected: tab.selected,
-            },
             Some(Page::Keymap(_)) => Location::Page(PageKind::Keymap),
-            Some(Page::Activity(_)) => Location::Page(PageKind::Activity),
             Some(Page::NewTab(_)) => Location::Page(PageKind::NewTab),
             None => Location::Home,
         }
@@ -4127,39 +2752,17 @@ impl ReaderApp {
                     false
                 }
             }
-            Location::Library {
-                view,
-                filter,
-                selected,
-            } => {
-                let index = match self
-                    .pages
-                    .iter()
-                    .position(|page| matches!(page, Page::Library(_)))
-                {
-                    Some(index) => index,
-                    None => self.open_page(Page::Library(Box::default())),
-                };
-                if let Some(Page::Library(tab)) = self.pages.get_mut(index) {
-                    tab.show(&self.library, view, filter, selected);
-                }
-                self.focus_page(index);
-                true
-            }
             Location::Page(kind) => {
                 let found = self.pages.iter().position(|page| {
                     matches!(
                         (page, kind),
-                        (Page::Keymap(_), PageKind::Keymap)
-                            | (Page::Activity(_), PageKind::Activity)
-                            | (Page::NewTab(_), PageKind::NewTab)
+                        (Page::Keymap(_), PageKind::Keymap) | (Page::NewTab(_), PageKind::NewTab)
                     )
                 });
                 let index = match found {
                     Some(index) => index,
                     None => self.open_page(match kind {
                         PageKind::Keymap => Page::Keymap(KeymapPage::default()),
-                        PageKind::Activity => Page::Activity(ActivityView::at(None)),
                         PageKind::NewTab => Page::NewTab(Launcher::default()),
                     }),
                 };
@@ -4173,18 +2776,7 @@ impl ReaderApp {
     fn restore_pages(&mut self, session: &LastSession) {
         for page in &session.pages {
             self.pages.push(match page {
-                SessionPage::Library {
-                    view,
-                    filter,
-                    selected,
-                } => Page::Library(Box::new(crate::library_tab::LibraryTab::restored(
-                    &self.library,
-                    *view,
-                    filter.clone(),
-                    *selected,
-                ))),
                 SessionPage::Keymap => Page::Keymap(KeymapPage::default()),
-                SessionPage::Activity => Page::Activity(ActivityView::at(None)),
                 SessionPage::NewTab => Page::NewTab(Launcher::default()),
             });
         }
@@ -4712,82 +3304,6 @@ impl ReaderApp {
                 self.open_page(Page::NewTab(Launcher::default()));
                 None
             }
-            Command::ReadingActivity => {
-                self.open_activity(None);
-                None
-            }
-            Command::Library => {
-                self.open_library();
-                None
-            }
-            Command::LibraryImport => {
-                self.library_tab_action(crate::library_tab::LibraryTabAction::OpenDialog, ctx);
-                None
-            }
-            Command::LibraryAddByIdentifier => {
-                self.library_tab_action(crate::library_tab::LibraryTabAction::AddByIdentifier, ctx);
-                None
-            }
-            Command::LibraryEnrichAll => {
-                self.library_tab_action(crate::library_tab::LibraryTabAction::Backfill, ctx);
-                None
-            }
-            Command::LibraryImportZotero => {
-                self.library_tab_action(crate::library_tab::LibraryTabAction::ImportZotero, ctx);
-                None
-            }
-            Command::LibraryHistory => {
-                self.open_library();
-                if let Some(Page::Library(tab)) = self
-                    .page_focused
-                    .and_then(|index| self.pages.get_mut(index))
-                {
-                    tab.view = crate::library_tab::View::History;
-                }
-                None
-            }
-            Command::LibraryMove => {
-                self.library_dialog = Some(self.choose_folder_dialog());
-                None
-            }
-            Command::LibraryPauseJobs => {
-                if self.library_jobs.is_paused() {
-                    self.library_jobs.resume();
-                    self.notices
-                        .push("The library's AI pass goes on.".to_string());
-                } else {
-                    self.library_jobs.pause();
-                    self.notices
-                        .push("The library's AI pass is paused.".to_string());
-                }
-                None
-            }
-            Command::LibraryOpenNote => {
-                let active = self.active.ok_or(Needs::Document.reason())?;
-                let note = self
-                    .library
-                    .library_item_for_path(&self.tabs[active].path)
-                    .and_then(|item| self.library.vault_note(item.id))
-                    .map(|record| record.relative_path.clone());
-                let vault = self
-                    .prefs
-                    .library
-                    .vault_root(self.library.files_root(), self.library.files_root_chosen());
-                match note.zip(vault) {
-                    Some((relative, vault)) => self.library_tab_action(
-                        crate::library_tab::LibraryTabAction::OpenNote(vault.join(relative)),
-                        ctx,
-                    ),
-                    None => return Err("This document has no note yet"),
-                }
-                None
-            }
-            Command::SidebarItem => {
-                let shown = self.prefs.show_sidebar && self.prefs.sidebar == SidebarTab::Item;
-                self.prefs.show_sidebar = !shown;
-                self.prefs.sidebar = SidebarTab::Item;
-                None
-            }
             Command::Home => {
                 self.activate(None);
                 None
@@ -5193,60 +3709,7 @@ impl ReaderApp {
             if !fresh {
                 self.translation_data = Some((self.translator.data_size(), Instant::now()));
             }
-            let library_facts = crate::settings_window::LibraryFacts {
-                translation_data: self.translation_data.map_or(0, |(bytes, _)| bytes),
-                folder: self.library.files_root().map(std::path::Path::to_path_buf),
-                folder_chosen: self.library.files_root_chosen(),
-                unenriched: self
-                    .library
-                    .library_items()
-                    .iter()
-                    .filter(|item| {
-                        item.trashed_at.is_none() && self.library.item_enrichment(item.id).is_none()
-                    })
-                    .count(),
-                model: self
-                    .user_settings
-                    .get()
-                    .and_then(|settings| settings.ai.resolved_library())
-                    .map(|model| model.model),
-                zotero: dirs::home_dir()
-                    .map(|home| home.join("Zotero").join("zotero.sqlite"))
-                    .filter(|path| path.is_file()),
-                meaning: Some(crate::meaning::with_engine(
-                    crate::meaning::card(&self.meaning.state()),
-                    &self.meaning_runtime.status(),
-                )),
-                link_handler: if self.persist {
-                    self.link_handler
-                        .get_or_insert_with(crate::instance::handler)
-                        .clone()
-                } else {
-                    None
-                },
-                rerank: Some(crate::meaning::with_engine(
-                    crate::meaning::card(&self.rerank.state()),
-                    &self.rerank_runtime.status(),
-                )),
-                index: self.library_search.as_ref().map(|search| {
-                    (
-                        search.status(),
-                        glyphst_search::Store::size_on_disk(search.path()),
-                    )
-                }),
-                sync: self.library_sync.status().clone(),
-                linked: self.library.linked_files(),
-                note_copies: self
-                    .vault_root()
-                    .map(|root| {
-                        self.vault_sync
-                            .index()
-                            .conflict_copies()
-                            .map(|note| root.join(&note.path))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            };
+            let translation_data = self.translation_data.map_or(0, |(bytes, _)| bytes);
             self.settings_window.show(
                 ctx,
                 SettingsContext {
@@ -5260,7 +3723,7 @@ impl ReaderApp {
                     system_theme: self.system_theme,
                     blur_supported: self.window_blur.support().known(),
                     background_seed,
-                    library: library_facts,
+                    translation_data,
                     machine: &self.machine,
                     cjk_fonts: &mut self.cjk_fonts,
                 },
@@ -5272,140 +3735,29 @@ impl ReaderApp {
             for action in actions {
                 self.effects_action(action, ctx);
             }
-            for action in std::mem::take(&mut self.settings_window.library_actions) {
-                use crate::settings_window::LibraryAction;
-                if action == LibraryAction::Reindex {
-                    if let Some(search) = &self.library_search {
-                        search.reindex();
-                    }
-                    continue;
+            if std::mem::take(&mut self.settings_window.clear_translations) {
+                let mut sessions = Vec::new();
+                let mut released = Vec::new();
+                for tab in &mut self.tabs {
+                    sessions.extend(tab.translation.take());
+                    released.extend(
+                        tab.reveals
+                            .pages()
+                            .into_iter()
+                            .map(|page| PageKey { tab: tab.id, page }),
+                    );
+                    tab.reveals = Default::default();
                 }
-                match action {
-                    LibraryAction::ClearTranslations => {
-                        let mut sessions = Vec::new();
-                        let mut released = Vec::new();
-                        for tab in &mut self.tabs {
-                            sessions.extend(tab.translation.take());
-                            released.extend(
-                                tab.reveals
-                                    .pages()
-                                    .into_iter()
-                                    .map(|page| PageKey { tab: tab.id, page }),
-                            );
-                            tab.reveals = Default::default();
-                        }
-                        self.with_gpu(|gpu| {
-                            for key in released {
-                                gpu.release_retired(key);
-                            }
-                        });
-                        match self.translator.clear_all(sessions, ctx) {
-                            Ok(done) => self.clearing.push(done),
-                            Err(error) => self.notices.push(error),
-                        }
-                        self.translation_data = None;
-                        continue;
+                self.with_gpu(|gpu| {
+                    for key in released {
+                        gpu.release_retired(key);
                     }
-                    LibraryAction::Meaning(action) => {
-                        self.meaning_action(action, ctx);
-                        continue;
-                    }
-                    LibraryAction::Rerank(action) => {
-                        self.rerank_action(action, ctx);
-                        continue;
-                    }
-                    LibraryAction::ForgetOpened => {
-                        if let Some(search) = &self.library_search {
-                            search.forget_opened();
-                        }
-                        continue;
-                    }
-                    LibraryAction::SyncNow => {
-                        self.library_sync.sync_now();
-                        continue;
-                    }
-                    LibraryAction::TestSync => {
-                        let secret = std::mem::take(&mut self.settings_window.sync_secret);
-                        let vault = self.vault_root();
-                        match crate::library_sync::target(
-                            &self.library,
-                            &self.prefs.library,
-                            vault.as_deref(),
-                        )
-                        .and_then(|target| target.remote)
-                        {
-                            Some(remote) => self.library_sync.test(
-                                remote,
-                                self.user_settings.store(),
-                                Some(secret),
-                            ),
-                            None => self
-                                .notices
-                                .push("Fill in where the library goes first.".to_string()),
-                        }
-                        continue;
-                    }
-                    LibraryAction::OpenFile(path) => {
-                        self.library_tab_action(
-                            crate::library_tab::LibraryTabAction::OpenNote(path),
-                            ctx,
-                        );
-                        continue;
-                    }
-                    LibraryAction::RegisterLinks => {
-                        match crate::instance::register() {
-                            Ok(()) => self.notices.push(
-                                "glyphst:// links from other apps open here now.".to_string(),
-                            ),
-                            Err(error) => self.notices.push(format!(
-                                "Could not register for glyphst:// links: {error:#}"
-                            )),
-                        }
-                        self.link_handler = None;
-                        continue;
-                    }
-                    _ => {}
+                });
+                match self.translator.clear_all(sessions, ctx) {
+                    Ok(done) => self.clearing.push(done),
+                    Err(error) => self.notices.push(error),
                 }
-                self.settings_window.open = false;
-                match action {
-                    LibraryAction::Reindex
-                    | LibraryAction::Meaning(_)
-                    | LibraryAction::Rerank(_)
-                    | LibraryAction::ForgetOpened
-                    | LibraryAction::RegisterLinks
-                    | LibraryAction::SyncNow
-                    | LibraryAction::TestSync
-                    | LibraryAction::ClearTranslations
-                    | LibraryAction::OpenFile(_) => {}
-                    LibraryAction::CopyLinked => match self.library.plan_copy_linked() {
-                        Ok(plan) => {
-                            self.library_dialog = Some(crate::library_dialogs::Dialog::Moving {
-                                done: 0,
-                                total: plan.files(),
-                            });
-                            self.folder_move =
-                                Some(crate::library_dialogs::FolderMove::start(plan, ctx));
-                        }
-                        Err(error) => self
-                            .notices
-                            .push(format!("Could not copy the linked files: {error:#}")),
-                    },
-                    LibraryAction::ChooseFolder => {
-                        self.library_dialog = Some(self.choose_folder_dialog());
-                    }
-                    LibraryAction::Enrich => match self.backfill_dialog(None) {
-                        Some(dialog) => self.library_dialog = Some(dialog),
-                        None => self
-                            .notices
-                            .push("Choose a library model in Settings › AI first.".to_string()),
-                    },
-                    LibraryAction::ImportZotero => {
-                        self.library_tab_action(
-                            crate::library_tab::LibraryTabAction::ImportZotero,
-                            ctx,
-                        );
-                    }
-                }
+                self.translation_data = None;
             }
         }
         if let Some(path) = self.pickers.take_image() {
@@ -5885,6 +4237,7 @@ impl ReaderApp {
                 time: self.started.elapsed().as_secs_f32(),
                 pointer: pointer.map(|[x, y]| [x as f32, y as f32]),
                 reveals,
+                min_stroke_width_px: self.prefs.min_stroke_width_px,
             },
         ));
         let painter = ui.painter_at(rect);
@@ -6835,155 +5188,8 @@ impl eframe::App for ReaderApp {
                 .map(|file| file.path().to_path_buf())
                 .collect()
         });
-        // On the library, everything dropped comes in; elsewhere documents
-        // open and folders come in.
-        let on_library = self.active.is_none()
-            && self
-                .page_focused
-                .is_some_and(|index| matches!(self.pages.get(index), Some(Page::Library(_))));
-        let (imports, opens): (Vec<PathBuf>, Vec<PathBuf>) = dropped
-            .into_iter()
-            .filter(|path| path.is_dir() || is_document(path))
-            .partition(|path| on_library || path.is_dir());
-        if !imports.is_empty() && self.persist {
-            self.importer.start(
-                &self.library,
-                imports,
-                // Into the library folder: the library is that folder.
-                crate::prefs::ImportMode::Copy,
-                None,
-                false,
-                &ctx,
-            );
-        }
-        for path in opens {
+        for path in dropped.into_iter().filter(|path| is_document(path)) {
             self.open(&path, &ctx, None);
-        }
-        // The vault follows the library (in a scripted run only the demo's,
-        // in a temporary folder).
-        if self.persist || self.demo_vault {
-            let vault = self.vault_root();
-            let quiet = self.library_sync.quiet(&self.library);
-            for notice in self.vault_sync.poll(&mut self.library, vault, quiet) {
-                self.notices.push(notice);
-            }
-        }
-        if self.persist {
-            if self.prefs.library.sync != crate::prefs::SyncMode::Off && !self.sync_backed_up {
-                self.sync_backed_up = true;
-                self.sync_backup();
-            }
-            let vault = self.vault_root();
-            let target =
-                crate::library_sync::target(&self.library, &self.prefs.library, vault.as_deref());
-            let keys = self.user_settings.store();
-            for notice in self.library_sync.poll(&mut self.library, target, &keys) {
-                self.notices.push(notice);
-            }
-            self.importer.poll(&mut self.library);
-            self.adopt_imported(&ctx);
-            // New items get their metadata looked up (and then the AI pass).
-            let added = self.importer.take_added();
-            if !added.is_empty()
-                && let Err(error) = self.library.enqueue_library_jobs(
-                    &added,
-                    glyphst_library::LibraryJobKind::Metadata,
-                    glyphst_library::LibraryJobOrigin::OnAdd,
-                    false,
-                )
-            {
-                self.notices.push(format!(
-                    "Could not queue the new items' metadata: {error:#}"
-                ));
-            }
-            let settings = self.user_settings.get().cloned();
-            if settings.as_ref().map(std::sync::Arc::as_ptr)
-                != self
-                    .library_jobs_settings
-                    .as_ref()
-                    .map(std::sync::Arc::as_ptr)
-            {
-                self.library_jobs.resume();
-                self.library_jobs_settings = settings.clone();
-            }
-            let model = settings.and_then(|settings| settings.ai.resolved_library());
-            for notice in self
-                .library_jobs
-                .poll(&mut self.library, &self.prefs.library, model)
-            {
-                self.notices.push(notice);
-            }
-            self.poll_pages();
-            if self.library_search.is_none() {
-                let path = crate::library_search::SearchService::default_path();
-                match crate::library_search::SearchService::start(&path, &ctx) {
-                    Ok(service) => {
-                        self.search_index
-                            .set_service(Some((path, Some(service.tool_searcher()))));
-                        self.library_search = Some(service);
-                    }
-                    Err(error) => {
-                        log::warn!("the library's search could not start: {error:#}");
-                    }
-                }
-            }
-        }
-        // Naming another llama-server, or choosing another model, makes a
-        // new setup for what changed; a download of the old model stops,
-        // keeping what came for a later resume.
-        let chosen = (
-            self.prefs.library.llama_server.clone(),
-            self.prefs.library.meaning_model.clone(),
-            self.prefs.library.rerank_model.clone(),
-        );
-        if self.persist && chosen != self.meaning_engine {
-            let (engine, meaning, rerank) = &chosen;
-            let (old_engine, old_meaning, old_rerank) = &self.meaning_engine;
-            if engine != old_engine || meaning != old_meaning {
-                self.meaning = crate::meaning::setup(Some(engine), meaning);
-            }
-            if engine != old_engine || rerank != old_rerank {
-                self.rerank = crate::meaning::rerank_setup(Some(engine), rerank);
-            }
-            self.meaning_engine = chosen;
-        }
-        let embedding = glyphst_embed::models::embedding(&self.prefs.library.meaning_model);
-        // The engines start once their models are downloaded (the
-        // reranker only when on) and the search takes them.
-        if let Some(search) = &mut self.library_search {
-            if let Some(change) = self
-                .meaning_runtime
-                .poll(self.meaning.paths(), embedding, &ctx)
-            {
-                search.set_embedder(change.map(|embedder| {
-                    embedder as std::sync::Arc<dyn glyphst_search::embed::Embedder>
-                }));
-            }
-            let wanted = self.rerank.paths().filter(|_| self.prefs.library.rerank);
-            if let Some(change) = self.rerank_runtime.poll(wanted, embedding, &ctx) {
-                search.set_reranker(change.map(|reranker| {
-                    reranker as std::sync::Arc<dyn glyphst_search::embed::Reranker>
-                }));
-            }
-        }
-        if let Some(search) = &mut self.library_search {
-            if self.persist {
-                search.set_paused(self.prefs.library.index_paused);
-            }
-            search.follow(&self.library, self.library_sync.files_arrived());
-            search.poll(&ctx);
-            // Items close in meaning, worked out anew: related suggestions.
-            if let Some(found) = search.neighbours()
-                && !self
-                    .neighbours_seen
-                    .as_ref()
-                    .is_some_and(|seen| std::sync::Arc::ptr_eq(seen, &found))
-            {
-                if let Err(error) = crate::knowledge::refresh_related(&mut self.library, &found) {
-                    log::warn!("could not suggest related items: {error:#}");
-                }
-                self.neighbours_seen = Some(found);
-            }
         }
         // Pictures dropped while the assistant is open go with its next
         // message.
@@ -7021,18 +5227,6 @@ impl eframe::App for ReaderApp {
             self.reload_changed(&ctx);
         }
         self.was_focused = focused;
-        // Reading time for the activity log.
-        let input = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || !i.events.is_empty());
-        let document = self.active.map(|active| self.tabs[active].path.clone());
-        let page = self
-            .active
-            .map(|active| self.tabs[active].current_page() + 1);
-        if let Some(read) = self
-            .reading
-            .tick(now, document.as_deref(), page, input, focused)
-        {
-            self.log_reading(read);
-        }
         self.user_settings.poll(now);
         self.translator.set_settings(self.user_settings.get());
         self.translator.poll();
@@ -7211,32 +5405,7 @@ impl eframe::App for ReaderApp {
                 } else if let Some(gallery) = self.gallery.as_mut() {
                     gallery.show(ui);
                 } else if let Some(index) = self.page_focused {
-                    // The assistant beside the library's pages asks about
-                    // the library (frame 05 · ask the library).
-                    if self.assistant.open {
-                        let area = ui.max_rect();
-                        let width = self.prefs.assistant_width.min(area.width() * 0.5);
-                        let right = egui::Rect::from_min_max(
-                            egui::pos2(area.right() - width, area.top()),
-                            area.max,
-                        );
-                        let left = egui::Rect::from_min_max(
-                            area.min,
-                            egui::pos2(right.left(), area.bottom()),
-                        );
-                        let mut page_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(left)
-                                .layout(egui::Layout::top_down(egui::Align::Min)),
-                        );
-                        self.show_page(&mut page_ui, index, &ctx);
-                        let tokens = Tokens::get(&ctx);
-                        ui.painter().rect_filled(right, 0, tokens.surface);
-                        glyphst_ui::pane::vline(ui, right.left() + 0.5, right.y_range());
-                        self.assistant_pane(ui, right, None);
-                    } else {
-                        self.show_page(ui, index, &ctx);
-                    }
+                    self.show_page(ui, index, &ctx);
                 } else if let Some(action) = self.home.ui(
                     ui,
                     crate::home::HomeContext {
@@ -7256,8 +5425,6 @@ impl eframe::App for ReaderApp {
                                 self.toggle_assistant();
                             }
                         }
-                        HomeAction::Activity(day) => self.open_activity(day),
-                        HomeAction::Library => self.open_library(),
                     }
                 }
             });
@@ -7266,7 +5433,6 @@ impl eframe::App for ReaderApp {
             self.chrome.tab_drag = None;
         }
         self.overlays(&ctx);
-        self.library_dialogs(&ctx);
         self.switcher_overlay(&ctx);
         if presenting && let Some(active) = self.active {
             self.present_overlay(&ctx, active, now);
@@ -7319,25 +5485,15 @@ impl eframe::App for ReaderApp {
             self.settings_window
                 .show_section(crate::settings_window::Section::Resources);
         }
-        if self.notices.show(&ctx, lift).as_deref() == Some("undo") {
-            match self.toast_undo.take() {
-                Some(ToastUndo::Highlight(id)) => self.remove_annotation(id),
-                Some(ToastUndo::Merge(edit)) => {
-                    if let Err(error) = self.library.revert_edit(&edit) {
-                        self.notices
-                            .push(format!("Could not undo the merge: {error:#}"));
-                    }
-                }
-                None => {}
-            }
+        if self.notices.show(&ctx, lift).as_deref() == Some("undo")
+            && let Some(ToastUndo::Highlight(id)) = self.toast_undo.take()
+        {
+            self.remove_annotation(id);
         }
         self.pending_keys_chip(&ctx, lift);
         let wallpaper_ready = self.wallpaper_loading.is_none();
         self.covers.poll(&ctx);
-        let covers_ready = !self.covers.pending()
-            && !self.vault_sync.busy()
-            && !self.library_sync.busy()
-            && !self.zotero.as_ref().is_some_and(|zotero| zotero.busy());
+        let covers_ready = !self.covers.pending();
         self.run_harness(&ctx, pages_drawn && wallpaper_ready && covers_ready, now);
         if self
             .transition
@@ -7353,42 +5509,16 @@ impl eframe::App for ReaderApp {
             self.last_position_save = now;
         }
 
-        // Links to the library (the assistant's citations) open here, and
-        // those other apps forwarded, once the search can find passages.
-        let forwarded = self
-            .instance
-            .as_ref()
-            .map(|instance| instance.take())
-            .unwrap_or_default();
-        // Documents and links macOS handed over (Finder, other apps).
+        // Documents macOS handed over (Finder).
         #[cfg(target_os = "macos")]
-        let forwarded = {
-            let (files, urls) = crate::macos_open::take();
+        {
+            let files = crate::macos_open::take();
             if !files.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             for path in files {
                 self.open(&path, &ctx, None);
             }
-            [forwarded, urls].concat()
-        };
-        if !forwarded.is_empty() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-        self.pending_links.extend(
-            forwarded
-                .iter()
-                .filter_map(|url| crate::links::parse_link(url)),
-        );
-        if !self.pending_links.is_empty()
-            && (self.library_search.is_some() || self.started.elapsed() > Duration::from_secs(3))
-        {
-            for link in std::mem::take(&mut self.pending_links) {
-                self.follow_link(link, &ctx);
-            }
-        }
-        for link in crate::links::take(&ctx) {
-            self.follow_link(link, &ctx);
         }
         self.settle_switcher();
         self.track_navigation();
@@ -7411,9 +5541,6 @@ impl eframe::App for ReaderApp {
     }
 
     fn on_exit(&mut self) {
-        if let Some(read) = self.reading.finish() {
-            self.log_reading(read);
-        }
         self.window_blur.detach();
     }
 

@@ -12,6 +12,8 @@
 
 use std::{
     cell::RefCell,
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     num::NonZero,
     ops::Range,
     rc::Rc,
@@ -29,7 +31,7 @@ use mupdf::{
 /// Axis-aligned rectangle in page space: `[x0, y0, x1, y1]`.
 pub type PageRect = [f32; 4];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PathVerb {
     MoveTo,
     LineTo,
@@ -38,11 +40,20 @@ pub enum PathVerb {
     Close,
 }
 
-/// A path whose points are already transformed into page space.
+/// A path whose points are already transformed into page space (or normalized
+/// font space inside [`GlyphOutline`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PagePath {
     pub verbs: Vec<PathVerb>,
     pub points: Vec<[f32; 2]>,
+}
+
+/// A deduplicated, unhinted glyph outline captured at identity CTM.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GlyphOutline {
+    pub path: PagePath,
+    /// Conservative control-point bounds in the outline's own coordinate space.
+    pub bounds: PageRect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +112,14 @@ pub enum VectorItem {
         even_odd: bool,
     },
     ClipPop,
+    /// A glyph drawn from [`VectorPage::glyphs`]`[glyph]`, mapped to page space
+    /// by `transform = [a, b, c, d, e, f]`:
+    /// `x' = a·x + c·y + e`, `y' = b·x + d·y + f`, nonzero fill rule.
+    Glyph {
+        glyph: u32,
+        transform: [f32; 6],
+        color: [u8; 4],
+    },
 }
 
 /// Largest image side kept as a texture; larger images are rasterized.
@@ -237,6 +256,8 @@ impl CaptureStats {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VectorPage {
     pub bounds: PageRect,
+    /// Deduplicated glyph outlines referenced by [`VectorItem::Glyph`].
+    pub glyphs: Vec<GlyphOutline>,
     pub draws: Vec<VectorDraw>,
     pub stats: CaptureStats,
 }
@@ -259,6 +280,8 @@ pub fn capture_display_list(display_list: &DisplayList) -> Result<VectorPage> {
 /// rest of the page, for drawing what is captured so far.
 pub struct VectorChunk {
     pub bounds: PageRect,
+    /// Glyph outlines captured up to this chunk; indices in `draws` refer here.
+    pub glyphs: Arc<Vec<GlyphOutline>>,
     /// The stencil clips open where the chunk starts, pushed again.
     pub open: Vec<VectorDraw>,
     pub draws: Arc<Vec<VectorDraw>>,
@@ -504,6 +527,9 @@ struct ChunkSink {
 struct Capture {
     bounds: PageRect,
     rgb: Colorspace,
+    glyphs: Vec<GlyphOutline>,
+    glyph_fonts: Vec<String>,
+    glyph_buckets: HashMap<u64, Vec<u32>>,
     draws: Vec<VectorDraw>,
     stats: CaptureStats,
     next_op: u32,
@@ -525,6 +551,9 @@ impl Capture {
         Self {
             bounds: [bounds.x0, bounds.y0, bounds.x1, bounds.y1],
             rgb: Colorspace::device_rgb(),
+            glyphs: Vec::new(),
+            glyph_fonts: Vec::new(),
+            glyph_buckets: HashMap::new(),
             draws: Vec::new(),
             stats: CaptureStats::default(),
             next_op: 0,
@@ -548,9 +577,53 @@ impl Capture {
         self.stats.raster_ops.sort();
         VectorPage {
             bounds: self.bounds,
+            glyphs: self.glyphs,
             draws: self.draws,
             stats: self.stats,
         }
+    }
+
+    fn intern_glyph(&mut self, font_name: &str, path: PagePath) -> Option<u32> {
+        let (&first, rest) = path.points.split_first()?;
+        let mut bounds = [first[0], first[1], first[0], first[1]];
+        for &[x, y] in rest {
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(y);
+            bounds[2] = bounds[2].max(x);
+            bounds[3] = bounds[3].max(y);
+        }
+        if !bounds.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        font_name.hash(&mut hasher);
+        path.verbs.hash(&mut hasher);
+        path.points.len().hash(&mut hasher);
+        for &[x, y] in &path.points {
+            canonical_bits(x).hash(&mut hasher);
+            canonical_bits(y).hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        let bucket = self.glyph_buckets.entry(hash).or_default();
+        for &id in bucket.iter() {
+            let existing = &self.glyphs[id as usize].path;
+            if self.glyph_fonts[id as usize] == font_name
+                && existing.verbs == path.verbs
+                && existing.points.len() == path.points.len()
+                && existing.points.iter().zip(&path.points).all(|(a, b)| {
+                    canonical_bits(a[0]) == canonical_bits(b[0])
+                        && canonical_bits(a[1]) == canonical_bits(b[1])
+                })
+            {
+                return Some(id);
+            }
+        }
+        let id = u32::try_from(self.glyphs.len()).ok()?;
+        self.stats.path_points += path.points.len();
+        self.glyphs.push(GlyphOutline { path, bounds });
+        self.glyph_fonts.push(font_name.to_owned());
+        bucket.push(id);
+        Some(id)
     }
 
     /// Hands out the draws since the last chunk once it is time.
@@ -566,6 +639,7 @@ impl Capture {
         sink.sent.push(draws.clone());
         let _ = sink.sender.send(VectorChunk {
             bounds: self.bounds,
+            glyphs: Arc::new(self.glyphs.clone()),
             open: std::mem::replace(&mut self.chunk_stencils, self.stencils.clone()),
             draws,
             still_open: self.stencils.len(),
@@ -784,36 +858,61 @@ impl NativeDevice for CaptureDevice {
             capture.raster(op, reason, bounds());
             return;
         }
-        let mut outlines = Vec::new();
+        let mut pending: Vec<(Option<usize>, [f32; 6])> = Vec::new();
+        let mut local_outlines: Vec<(String, PagePath)> = Vec::new();
         for span in text.spans() {
             let font = span.font();
+            let font_name = font.name().to_owned();
             let trm = span.trm();
+            let mut span_cache: HashMap<i32, Option<usize>> = HashMap::new();
             for item in span.items() {
-                if item.gid() < 0 {
+                let gid = item.gid();
+                if gid < 0 {
                     continue;
                 }
+                let local = match span_cache.get(&gid) {
+                    Some(&entry) => entry,
+                    None => match font.outline_glyph(gid) {
+                        Ok(Some(outline)) => {
+                            let path = page_path(&outline, &Matrix::IDENTITY);
+                            let entry = (!path.points.is_empty()).then(|| {
+                                let index = local_outlines.len();
+                                local_outlines.push((font_name.clone(), path));
+                                index
+                            });
+                            span_cache.insert(gid, entry);
+                            entry
+                        }
+                        Ok(None) | Err(_) => {
+                            capture.raster(op, RasterReason::GlyphWithoutOutline, bounds());
+                            return;
+                        }
+                    },
+                };
                 let mut glyph = trm.clone();
                 glyph.e = item.x();
                 glyph.f = item.y();
                 glyph.concat(ctm.clone());
-                match font.outline_glyph_with_ctm(item.gid(), &glyph) {
-                    Ok(Some(outline)) => outlines.push(page_path(&outline, &Matrix::IDENTITY)),
-                    Ok(None) | Err(_) => {
-                        capture.raster(op, RasterReason::GlyphWithoutOutline, bounds());
-                        return;
-                    }
-                }
+                pending.push((
+                    local,
+                    [glyph.a, glyph.b, glyph.c, glyph.d, glyph.e, glyph.f],
+                ));
             }
         }
+        let interned: Vec<Option<u32>> = local_outlines
+            .into_iter()
+            .map(|(font_name, path)| capture.intern_glyph(&font_name, path))
+            .collect();
         let color = capture.color(color_space, color, alpha, cp);
-        for outline in outlines {
+        for (local, transform) in pending {
             capture.stats.glyphs += 1;
-            capture.stats.path_points += outline.points.len();
-            capture.push_vector(VectorItem::Fill {
-                path: outline,
-                even_odd: false,
-                color,
-            });
+            if let Some(glyph) = local.and_then(|index| interned[index]) {
+                capture.push_vector(VectorItem::Glyph {
+                    glyph,
+                    transform,
+                    color,
+                });
+            }
         }
     }
 
@@ -1231,6 +1330,10 @@ impl PathWalker for PageSpaceWalker<'_> {
     }
 }
 
+fn canonical_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
 fn page_path(path: &Path, ctm: &Matrix) -> PagePath {
     let mut walker = PageSpaceWalker {
         ctm,
@@ -1375,6 +1478,7 @@ mod tests {
             VectorItem::Image { .. } => "image",
             VectorItem::ClipPush { .. } => "clip",
             VectorItem::ClipPop => "unclip",
+            VectorItem::Glyph { .. } => "glyph",
         }
     }
 
@@ -1452,13 +1556,20 @@ mod tests {
     }
 
     #[test]
-    fn text_becomes_glyph_outline_fills() {
+    fn text_becomes_deduplicated_glyph_outlines() {
         let (page, _) = capture(
-            "BT /F1 24 Tf 10 40 Td (Hi) Tj ET",
+            "BT /F1 24 Tf 10 40 Td (HiH) Tj ET",
             "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
         );
-        assert_eq!(page.stats.glyphs, 2);
-        assert_eq!(kinds(&page), ["fill", "fill"]);
+        assert_eq!(page.stats.glyphs, 3);
+        assert_eq!(page.glyphs.len(), 2, "repeated 'H' is interned once");
+        assert_eq!(kinds(&page), ["glyph", "glyph", "glyph"]);
+        let glyph_id = |i: usize| match page.draws[i].item {
+            VectorItem::Glyph { glyph, .. } => glyph,
+            _ => unreachable!(),
+        };
+        assert_eq!(glyph_id(0), glyph_id(2));
+        assert_ne!(glyph_id(0), glyph_id(1));
     }
 
     #[test]

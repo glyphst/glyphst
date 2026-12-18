@@ -1,11 +1,10 @@
 //! `@` mentions in the assistant's composer: what the user can attach (pages
 //! as text or images, the selection, documents, outline sections,
-//! annotations, library books), the menu that offers them, and the context
-//! they become.
+//! annotations), the menu that offers them, and the context they become.
 //!
-//! What can change in the reader (the selection, an annotation, a book's
-//! details) is copied when it is mentioned; pages are read when the message
-//! is sent, on the assistant's worker thread.
+//! What can change in the reader (the selection, an annotation) is copied
+//! when it is mentioned; pages are read when the message is sent, on the
+//! assistant's worker thread.
 
 use glyphst_ai::agent::{AgentCancellationToken, AgentImage};
 
@@ -42,7 +41,7 @@ pub enum Mention {
         first: usize,
         last: usize,
     },
-    /// Text copied when mentioned: the selection, an annotation, a book.
+    /// Text copied when mentioned: the selection or an annotation.
     Text {
         kind: &'static str,
         label: String,
@@ -97,7 +96,6 @@ impl Mention {
             "document" => "book-open",
             "selection" => "type",
             "annotation" => "highlighter",
-            "book" => "library",
             _ => "file-text",
         };
         Self::Saved {
@@ -115,7 +113,6 @@ impl Mention {
             Self::Text { kind, .. } => match *kind {
                 "selection" => "type",
                 "annotation" => "highlighter",
-                "book" => "library",
                 _ => "file-text",
             },
             Self::Saved { icon, .. } => icon,
@@ -254,7 +251,6 @@ pub enum Group {
     Sections,
     Annotations,
     Documents,
-    Library,
 }
 
 impl Group {
@@ -265,18 +261,16 @@ impl Group {
             Self::Sections => "Sections",
             Self::Annotations => "Annotations",
             Self::Documents => "Open documents",
-            Self::Library => "Library",
         }
     }
 }
 
 /// Words that narrow the menu to one group, typed first after `@`
 /// (`@section intro`), as Zed's mention modes.
-pub const MODES: [(&str, Group); 4] = [
+pub const MODES: [(&str, Group); 3] = [
     ("section", Group::Sections),
     ("note", Group::Annotations),
     ("doc", Group::Documents),
-    ("book", Group::Library),
 ];
 
 /// The group a query names, and the rest of it.
@@ -299,8 +293,6 @@ pub struct Sources {
     pub selection: Option<(usize, String)>,
     /// The active document's annotations: a label and the text to attach.
     pub annotations: Vec<(String, String)>,
-    /// Library books: a label and their details.
-    pub books: Vec<(String, String)>,
 }
 
 /// The menu's entries for `query` (the text after `@`), best first.
@@ -308,16 +300,13 @@ pub fn candidates(sources: &Sources, query: &str) -> Vec<Candidate> {
     let query = query.trim_start().to_lowercase();
     if let Some((group, rest)) = mode(&query) {
         let mut out = candidates(sources, rest);
-        if group == Group::Library && rest.is_empty() {
-            out = books(sources, "");
-        }
         out.retain(|candidate| candidate.group == group);
         return out;
     }
     let query = query.trim().to_string();
     let mut out = Vec::new();
     let Some(active) = sources.documents.first() else {
-        return books(sources, &query);
+        return out;
     };
     if let Some((first, last)) = page_query(&query) {
         let last = last.unwrap_or(first).max(first);
@@ -413,9 +402,6 @@ pub fn candidates(sources: &Sources, query: &str) -> Vec<Candidate> {
                 },
             }),
     );
-    if !query.is_empty() {
-        out.extend(books(sources, &query));
-    }
     out.truncate(MAX_CANDIDATES);
     out
 }
@@ -449,25 +435,6 @@ fn sections(sources: &Sources, active: &OpenDocument, query: &str) -> Vec<Candid
                     last,
                 },
             }
-        })
-        .collect()
-}
-
-fn books(sources: &Sources, query: &str) -> Vec<Candidate> {
-    sources
-        .books
-        .iter()
-        .filter(|(label, _)| matches(query, label))
-        .take(10)
-        .map(|(label, text)| Candidate {
-            title: label.clone(),
-            detail: "Library".into(),
-            group: Group::Library,
-            mention: Mention::Text {
-                kind: "book",
-                label: short(label),
-                text: text.clone(),
-            },
         })
         .collect()
 }
@@ -576,7 +543,6 @@ mod tests {
             ],
             selection: Some((4, "a selected sentence".into())),
             annotations: vec![("Highlight: key claim".into(), "key claim".into())],
-            books: vec![("Old book by Ada".into(), "details".into())],
         };
         let titles = |query: &str| {
             candidates(&sources, query)
@@ -597,16 +563,6 @@ mod tests {
         );
         assert!(all.contains(&"Methods".to_string()));
         assert!(all.contains(&"Highlight: key claim".to_string()));
-        assert!(
-            !all.iter().any(|title| title == "Old book by Ada"),
-            "books need a query"
-        );
-        assert_eq!(titles("ada"), ["Old book by Ada"]);
-        assert_eq!(
-            titles("book "),
-            ["Old book by Ada"],
-            "the book mode lists books"
-        );
         assert_eq!(titles("section meth"), ["Methods"]);
         assert_eq!(titles("note"), ["Notes"], "a mode needs a space");
         assert_eq!(match_positions("mth", "Methods"), Some(vec![0, 2, 3]));

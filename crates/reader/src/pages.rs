@@ -1,19 +1,12 @@
-//! Tabs that are not documents: the keyboard shortcuts, a new tab's
-//! launcher (frame 04b), the reading activity (frame 04c) and the library
-//! (frame 04d). They sit in
-//! the tab bar after the documents and show in place of home; while one
-//! shows, `ReaderApp::active` is `None`.
+//! Tabs that are not documents: the keyboard shortcuts and a new tab's
+//! launcher (frame 04b). They sit in the tab bar after the documents and
+//! show in place of home; while one shows, `ReaderApp::active` is `None`.
 
-use crate::{
-    activity_view::ActivityView, keymap_page::KeymapPage, launcher::Launcher,
-    library_tab::LibraryTab,
-};
+use crate::{keymap_page::KeymapPage, launcher::Launcher};
 
 pub enum Page {
     Keymap(KeymapPage),
     NewTab(Launcher),
-    Activity(ActivityView),
-    Library(Box<LibraryTab>),
 }
 
 impl Page {
@@ -21,8 +14,6 @@ impl Page {
         match self {
             Self::Keymap(_) => "Keyboard shortcuts",
             Self::NewTab(_) => "new tab",
-            Self::Activity(_) => "reading activity",
-            Self::Library(_) => "library",
         }
     }
 
@@ -30,8 +21,6 @@ impl Page {
         match self {
             Self::Keymap(_) => "keyboard",
             Self::NewTab(_) => "plus",
-            Self::Activity(_) => "activity",
-            Self::Library(_) => "library",
         }
     }
 

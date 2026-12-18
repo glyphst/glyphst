@@ -65,7 +65,7 @@ pub(crate) fn formula(
     }
     let rendered =
         render(tex, display, size * pixels_per_point, color).map(|(image, ascent_px)| {
-            let size = image.size;
+            let size = image.resolution();
             let texture = ctx.load_texture(format!("math-{key:x}"), image, TextureOptions::LINEAR);
             Arc::new(Formula {
                 texture,

@@ -1,17 +1,15 @@
 use crate::renderer::{SAMPLE_COUNT, STENCIL_FORMAT, stencil_attachment};
 
-/// Multisampled color and stencil attachments for drawing pages, with a
-/// single-sampled texture they resolve into.
+/// Single-sampled color and stencil attachments for drawing pages.
 pub struct OffscreenTarget {
     size: [u32; 2],
-    msaa: wgpu::TextureView,
     stencil: wgpu::TextureView,
     resolve: wgpu::Texture,
     resolve_view: wgpu::TextureView,
 }
 
 impl OffscreenTarget {
-    /// `resolve_usage` is added to the resolve texture's render-attachment
+    /// `resolve_usage` is added to the color texture's render-attachment
     /// usage, for example `COPY_SRC` for readback or `TEXTURE_BINDING` for
     /// sampling it.
     pub fn new(
@@ -21,7 +19,7 @@ impl OffscreenTarget {
         resolve_usage: wgpu::TextureUsages,
     ) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
-        let texture = |samples, format, usage| {
+        let texture = |format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("pdf_gpu_offscreen"),
                 size: wgpu::Extent3d {
@@ -30,30 +28,22 @@ impl OffscreenTarget {
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: samples,
+                sample_count: SAMPLE_COUNT,
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage,
                 view_formats: &[],
             })
         };
-        let msaa = texture(SAMPLE_COUNT, format, wgpu::TextureUsages::RENDER_ATTACHMENT)
+        let stencil = texture(STENCIL_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT)
             .create_view(&Default::default());
-        let stencil = texture(
-            SAMPLE_COUNT,
-            STENCIL_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&Default::default());
         let resolve = texture(
-            1,
             format,
             wgpu::TextureUsages::RENDER_ATTACHMENT | resolve_usage,
         );
         let resolve_view = resolve.create_view(&Default::default());
         Self {
             size,
-            msaa,
             stencil,
             resolve,
             resolve_view,
@@ -94,11 +84,11 @@ impl OffscreenTarget {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pdf_gpu_page"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.msaa,
-                resolve_target: Some(resolve),
+                view: resolve,
+                resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear),
-                    store: wgpu::StoreOp::Discard,
+                    store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
             })],

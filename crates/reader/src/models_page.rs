@@ -18,14 +18,9 @@ use glyphst_ui::{
     meter::Meter,
     settings as ui_settings,
     theme::{self, Tokens},
-    toggle::Switch,
 };
 
-use crate::{
-    meaning::{MeaningAction, MeaningCard},
-    settings_window::{LibraryAction, LibraryFacts},
-    user_settings::UserSettings,
-};
+use crate::user_settings::UserSettings;
 
 /// The width of a row's action slot, its progress slot and the gap
 /// between a row's parts (frame 07c).
@@ -41,9 +36,6 @@ const USAGE_SECONDS: f32 = 2.0;
 #[derive(Default)]
 pub struct ModelsPage {
     ocr: HashMap<(&'static str, OcrDevice), Setup>,
-    /// Search models other than the ones in use (those are the app's), by
-    /// id and the `llama-server` they were made with.
-    search: HashMap<(&'static str, String), Setup>,
     /// What went wrong removing a model.
     notice: Option<String>,
     /// The folders' sizes, and when they were read.
@@ -53,10 +45,7 @@ pub struct ModelsPage {
 /// What the page needs from the app.
 pub struct ModelsContext<'a> {
     pub user: &'a mut UserSettings,
-    pub library: &'a mut crate::prefs::LibraryPrefs,
-    pub facts: &'a LibraryFacts,
     pub machine: &'a Machine,
-    pub actions: &'a mut Vec<LibraryAction>,
     pub cjk_fonts: &'a mut crate::cjk_fonts::CjkFonts,
 }
 
@@ -122,10 +111,7 @@ impl ModelsPage {
     pub fn show(&mut self, ui: &mut Ui, app: ModelsContext<'_>) {
         let ModelsContext {
             user,
-            library,
-            facts,
             machine,
-            actions,
             cjk_fonts,
         } = app;
         ui_settings::group(ui, "", |group| {
@@ -138,8 +124,6 @@ impl ModelsPage {
             ui_settings::group(ui, "", |group| group.note(notice));
         }
         self.text_recognition(ui, user, machine);
-        self.search(ui, library, facts, machine, actions, Task::Embedding);
-        self.search(ui, library, facts, machine, actions, Task::Rerank);
         self.fonts(ui, cjk_fonts);
         let fresh = self
             .usage
@@ -163,8 +147,11 @@ impl ModelsPage {
                     size(usage.partial)
                 )),
                 |ui| {
-                    if ui.add(Button::bracket_muted("open folder")).clicked() {
-                        actions.push(LibraryAction::OpenFile(glyphst_core::paths::data_dir()));
+                    if ui.add(Button::bracket_muted("open folder")).clicked()
+                        && let Err(error) =
+                            crate::effects_page::open_folder(&glyphst_core::paths::data_dir())
+                    {
+                        self.notice = Some(format!("could not open folder: {error}"));
                     }
                 },
             );
@@ -238,100 +225,6 @@ impl ModelsPage {
         }
     }
 
-    fn search(
-        &mut self,
-        ui: &mut Ui,
-        library: &mut crate::prefs::LibraryPrefs,
-        facts: &LibraryFacts,
-        machine: &Machine,
-        actions: &mut Vec<LibraryAction>,
-        task: Task,
-    ) {
-        let (title, chosen, card) = match task {
-            Task::Embedding => (
-                "search by meaning",
-                library.meaning_model.clone(),
-                facts.meaning.as_ref(),
-            ),
-            _ => (
-                "rerank",
-                library.rerank_model.clone(),
-                facts.rerank.as_ref(),
-            ),
-        };
-        let suggested = machine.suggestion(task).id;
-        let engine = library.llama_server.clone();
-        ui_settings::group(ui, title, |group| {
-            for entry in catalog::for_task(task) {
-                let in_use = chosen == entry.id;
-                if in_use && let Some(card) = card {
-                    // The one in use is the app's: its state and engine.
-                    let row = Row {
-                        in_use: true,
-                        ready: card_ready(card),
-                        entry,
-                        suggested: suggested == entry.id,
-                        description: entry.note.to_owned(),
-                        progress: card_progress(card),
-                    };
-                    group.full(|ui| {
-                        model_row(
-                            ui,
-                            &row,
-                            |ui| {
-                                card_buttons(ui, card, |action| {
-                                    actions.push(match task {
-                                        Task::Embedding => LibraryAction::Meaning(action),
-                                        _ => LibraryAction::Rerank(action),
-                                    });
-                                });
-                                None
-                            },
-                            |ui| {
-                                if task == Task::Rerank && card_ready(card) {
-                                    ui.add(Switch(&mut library.rerank));
-                                }
-                            },
-                        );
-                    });
-                    continue;
-                }
-                let setup = self
-                    .search
-                    .entry((entry.id, engine.clone()))
-                    .or_insert_with(|| match task {
-                        Task::Embedding => crate::meaning::setup(Some(&engine), entry.id),
-                        _ => crate::meaning::rerank_setup(Some(&engine), entry.id),
-                    });
-                let state = setup.state();
-                let mut description = entry.note.to_owned();
-                if task == Task::Embedding && state == SetupState::Ready {
-                    description.push_str(" Using it reads the library's passages again.");
-                }
-                let row = Row {
-                    in_use: false,
-                    ready: state == SetupState::Ready,
-                    entry,
-                    suggested: suggested == entry.id,
-                    description,
-                    progress: progress(&state),
-                };
-                let mut action = None;
-                group.full(|ui| {
-                    action = model_row(ui, &row, |ui| action_buttons(ui, setup, &state), |_| {});
-                });
-                match action {
-                    Some(RowAction::Use) => match task {
-                        Task::Embedding => library.meaning_model = entry.id.to_owned(),
-                        _ => library.rerank_model = entry.id.to_owned(),
-                    },
-                    Some(RowAction::Remove) => self.remove(entry),
-                    None => {}
-                }
-            }
-        });
-    }
-
     /// The CJK fonts, a pack a language: in use once here; a pack whose
     /// families this computer has already needs no download.
     fn fonts(&mut self, ui: &mut Ui, cjk_fonts: &mut crate::cjk_fonts::CjkFonts) {
@@ -395,7 +288,6 @@ impl ModelsPage {
             .err()
             .map(|error| format!("could not remove {}: {error}", entry.name));
         self.ocr.retain(|(id, _), _| *id != entry.id);
-        self.search.retain(|(id, _), _| *id != entry.id);
         self.usage = None;
     }
 }
@@ -746,98 +638,6 @@ fn ocr_device(device: OcrDevice) -> glyphst_ocr::Device {
     match device {
         OcrDevice::Cpu => glyphst_ocr::Device::Cpu,
         OcrDevice::Gpu => glyphst_ocr::Device::Gpu,
-    }
-}
-
-/// The search model in use's state, for its progress slot.
-fn card_progress(card: &MeaningCard) -> Option<Progress> {
-    let fraction = |done: u64, total: u64| done as f32 / total.max(1) as f32;
-    let note = |text: &str| {
-        Some(Progress::Note {
-            text: text.to_owned(),
-            error: false,
-        })
-    };
-    match card {
-        MeaningCard::Offer { kept, total } if *kept > 0 => Some(Progress::Bar {
-            fraction: fraction(*kept, *total),
-            text: "paused".to_owned(),
-            paused: true,
-        }),
-        MeaningCard::Offer { .. } => None,
-        MeaningCard::Downloading {
-            done,
-            total,
-            rate,
-            seconds_left,
-            ..
-        } => Some(Progress::Bar {
-            fraction: fraction(*done, *total),
-            text: rate_line(*rate, *seconds_left),
-            paused: false,
-        }),
-        MeaningCard::Retrying { seconds, .. } => {
-            note(&format!("network lost · again in {seconds} s"))
-        }
-        MeaningCard::Paused { done, total } => Some(Progress::Bar {
-            fraction: fraction(*done, *total),
-            text: "paused".to_owned(),
-            paused: true,
-        }),
-        MeaningCard::Failed { title, .. } => Some(Progress::Note {
-            text: title.clone(),
-            error: true,
-        }),
-        MeaningCard::Starting => note("starting the engine…"),
-        MeaningCard::EngineFailed { log } => Some(Progress::Note {
-            text: format!("the engine did not start · {log}"),
-            error: true,
-        }),
-        MeaningCard::OnCpu => note("✓ running on the CPU"),
-        MeaningCard::Ready => note("✓ running"),
-    }
-}
-
-fn card_ready(card: &MeaningCard) -> bool {
-    matches!(
-        card,
-        MeaningCard::Starting
-            | MeaningCard::EngineFailed { .. }
-            | MeaningCard::OnCpu
-            | MeaningCard::Ready
-    )
-}
-
-/// The in-use search model's buttons, as [`action_buttons`] lays them.
-fn card_buttons(ui: &mut Ui, card: &MeaningCard, mut act: impl FnMut(MeaningAction)) {
-    let button = |ui: &mut Ui, label: &str, width: f32, action: MeaningAction| {
-        ui.add(Button::ghost(label).min_width(width))
-            .clicked()
-            .then_some(action)
-    };
-    let asked = match card {
-        MeaningCard::Offer { kept, .. } => button(
-            ui,
-            if *kept > 0 { "resume" } else { "download" },
-            ACTION_WIDTH,
-            MeaningAction::Download,
-        ),
-        MeaningCard::Downloading { .. } | MeaningCard::Retrying { .. } => {
-            button(ui, "pause", ACTION_WIDTH, MeaningAction::Pause)
-        }
-        MeaningCard::Paused { .. } => {
-            let discard = glyphst_ui::button::icon(ui, "x", 14.0, false, "discard what came")
-                .clicked()
-                .then_some(MeaningAction::Discard);
-            button(ui, "resume", ACTION_WIDTH - 34.0, MeaningAction::Download).or(discard)
-        }
-        MeaningCard::Failed { .. } | MeaningCard::EngineFailed { .. } => {
-            button(ui, "retry", ACTION_WIDTH, MeaningAction::Download)
-        }
-        MeaningCard::Starting | MeaningCard::OnCpu | MeaningCard::Ready => None,
-    };
-    if let Some(action) = asked {
-        act(action);
     }
 }
 

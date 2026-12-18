@@ -1,21 +1,21 @@
 //! The new tab (frame 04b): `What do you want to read?` over a field that
 //! takes a path (completed from the folder it names) or words that filter
-//! the library table below, links to open a file or go elsewhere, and the
-//! recent documents' first pages. Opening a document turns the tab into
-//! it.
+//! the recent documents table below, links to open a file or go home, and
+//! the recent documents' first pages. Opening a document turns the tab
+//! into it.
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
-use glyphst_library::LibraryStore;
+use glyphst_store::ReaderStore;
 use glyphst_ui::{button::Button, field::TextField, key::Key, layout, motif, row::ListRow};
 
 use crate::{
     covers::Covers,
     home::{self, Doc, HomeAction},
-    library_view::{LibraryAction, LibraryView, Mode},
+    recent_view::{Mode, RecentAction, RecentView},
     theme::{self, Tokens},
 };
 
@@ -28,8 +28,6 @@ pub enum LauncherAction {
     Open(PathBuf),
     OpenDialog,
     Home,
-    Library,
-    Activity,
 }
 
 pub struct Launcher {
@@ -38,7 +36,7 @@ pub struct Launcher {
     selected: usize,
     /// The field has had the keys once (on the first frame).
     focused: bool,
-    library: LibraryView,
+    recent: RecentView,
 }
 
 impl Default for Launcher {
@@ -47,7 +45,7 @@ impl Default for Launcher {
             query: String::new(),
             selected: 0,
             focused: false,
-            library: LibraryView::new("launcher-library"),
+            recent: RecentView::new("launcher-recent"),
         }
     }
 }
@@ -62,7 +60,7 @@ struct Match {
 }
 
 pub struct LauncherContext<'a> {
-    pub library: &'a LibraryStore,
+    pub library: &'a ReaderStore,
     pub page_counts: &'a BTreeMap<String, usize>,
     pub covers: &'a mut Covers,
     pub picking: bool,
@@ -139,8 +137,8 @@ impl Launcher {
         let docs = home::documents(context.library, context.page_counts);
         let query = self.query.trim().to_owned();
         let path = is_path(&query);
-        // Words filter the library below; a path lists its folder.
-        self.library.filter = if path { String::new() } else { query.clone() };
+        // Words filter the recent table below; a path lists its folder.
+        self.recent.filter = if path { String::new() } else { query.clone() };
         let matches = if path {
             path_matches(&self.query)
         } else {
@@ -148,7 +146,7 @@ impl Launcher {
         };
         self.selected = self.selected.min(matches.len().saturating_sub(1));
         let first_doc = (!path && !query.is_empty())
-            .then(|| self.library.rows(&docs).first().map(|doc| doc.path.clone()))
+            .then(|| self.recent.rows(&docs).first().map(|doc| doc.path.clone()))
             .flatten();
         egui::ScrollArea::vertical()
             .id_salt("launcher")
@@ -164,7 +162,7 @@ impl Launcher {
                             .color(tokens.text),
                     );
                     let field_id = ui.scope_id().with("launcher-field");
-                    let field = TextField::new(&mut self.query, "a path, a title or an author…")
+                    let field = TextField::new(&mut self.query, "a path or a title…")
                         .icon("folder-search")
                         .width(column)
                         .id(field_id)
@@ -225,15 +223,10 @@ impl Launcher {
                     }
                     if !path && !docs.is_empty() {
                         ui.add_space(8.0);
-                        match self.library.ui(ui, &docs, column, Mode::Launcher, None) {
-                            Some(LibraryAction::Open(path)) => {
-                                action = Some(LauncherAction::Open(path));
-                            }
-                            Some(LibraryAction::Tab) => action = Some(LauncherAction::Library),
-                            Some(LibraryAction::OpenDialog) => {
-                                action = Some(LauncherAction::OpenDialog);
-                            }
-                            None => {}
+                        if let Some(RecentAction::Open(path)) =
+                            self.recent.ui(ui, &docs, column, Mode::Launcher)
+                        {
+                            action = Some(LauncherAction::Open(path));
                         }
                     }
                     ui.add_space(48.0);
@@ -313,8 +306,7 @@ impl Launcher {
     }
 }
 
-/// `[ open file… ]` with its key, `[ library ]`, `[ reading activity ]`
-/// and `[ home ]`.
+/// `[ open file… ]` with its key and `[ home ]`.
 fn links(ui: &mut egui::Ui, context: &LauncherContext<'_>) -> Option<LauncherAction> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
@@ -328,15 +320,9 @@ fn links(ui: &mut egui::Ui, context: &LauncherContext<'_>) -> Option<LauncherAct
         if let Some(key) = &context.open_key {
             ui.add(Key(&glyphst_ui::key::display(key)));
         }
-        for (label, chosen) in [
-            ("library", LauncherAction::Library),
-            ("reading activity", LauncherAction::Activity),
-            ("home", LauncherAction::Home),
-        ] {
-            ui.add_space(10.0);
-            if ui.add(Button::bracket_muted(label)).clicked() {
-                action = Some(chosen);
-            }
+        ui.add_space(10.0);
+        if ui.add(Button::bracket_muted("home")).clicked() {
+            action = Some(LauncherAction::Home);
         }
     });
     action

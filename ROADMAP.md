@@ -4,7 +4,7 @@ A short ordered shortlist for tasks without a more specific user direction.
 Select one bounded step, verify its current premise, and finish its acceptance
 checks. Update affected entries when evidence changes; remove completed work
 rather than appending a progress history. Evidence below was reviewed on
-2026-10-13; each entry identifies its relevant
+2026-12-18; each entry identifies its relevant
 checkpoint or evidence.
 
 Use [architecture](ARCHITECTURE.md) for boundaries and
@@ -17,19 +17,18 @@ Use [architecture](ARCHITECTURE.md) for boundaries and
 **Current evidence:** The [Reader](crates/reader) runs on egui with the GPU
 vector renderer; it replaced the GPUI Reader (removed with the GPUI crates
 and the abandoned Files app in M5). It has:
-- **M1-M4:** a library home, [craft-ui](https://github.com/storytold/craft-libs)
+- **M1-M4:** a recent-documents home, [craft-ui](https://github.com/storytold/craft-libs)
   tabs, the GPU document view, presentation mode (fullscreen, a tool ring,
   ink, the laser and a clock), reading positions, text
   selection, find, links with history, bookmarks/highlights/notes, a
   sidebar, EPUB reflow, selection and whole-document translation, an
-  assistant (streaming answers, document tools, sessions in the library), a
+  assistant (streaming answers, document tools, sessions in the store), a
   command registry and palette, configurable shortcuts and a settings
   window; [effects](crates/effects) for transitions and backgrounds.
 - **Styling:** the glyph design (`design/reader/main.pen`) on the `ui` crate's
   components: mono chrome, hairline panes docked beside the pages, a
   status bar in place of the dock and progress line, rule titles and tree
-  branches, first-page covers, a reading heatmap and activity log on home,
-  new tabs with a launcher, a reading activity tab, and new appearance
+  branches, first-page covers, new tabs with a launcher, and appearance
   settings (accent, fonts, ui scale, density, ornaments).
 - **M5:** page uploads spread across frames; split panes (a tab dragged
   onto a pane's edge, or Split right/down, opens beside it; each pane has a
@@ -56,72 +55,12 @@ and the abandoned Files app in M5). It has:
   the sidebar outline follows the section being read (scrolling it away
   pauses following; the locate button resumes it), its entries collapse
   and their parents stick at the top, and the thumbnails follow the page.
-- **Library (2026-10-19):** papers and books are managed as in Zotero:
-  - collections an item can share (virtual folders), in a library
-    folder the user chooses: the library is that folder, files are
-    copied in, and files opened from outside it are listed under history
-    with `+ add to library` (linked items from before can be copied in);
-  - metadata from the DOI, arXiv id or ISBN on the first pages (arXiv,
-    Crossref, OpenAlex, Open Library); duplicates found, then merged or
-    kept apart, with undo;
-  - coloured tags and related items, also from Zotero;
-  - the library model's pass (summary, key points, tags, a collection),
-    run on new items and asked before the backfill; its tags apply on
-    their own and look like the user's, which no AI changes;
-  - each paper's stages shown as it is processed (details, text, meaning,
-    summary): shimmering placeholders in its row and item pane, failures
-    with `[ try again ]`;
-  - a table whose columns fit their text (venue and date added when
-    wide, chosen from the header's menu);
-  - right-click on rows, tags and collections, a click on a tag for its
-    papers, papers dragged onto collections, new, renamed and deleted
-    collections and tags;
-  - a Markdown vault Obsidian can open, with tag edits flowing back;
-  - adding by identifier and importing from Zotero (notes, PDF
-    highlights);
-  - the agents' library tools, including metadata lookups, merges and
-    their own blocks in vault notes. Frames 04d-04m, 04u-04w, 06d, 03b
-    and 07-library.
-- **Navigation (2026-10-23):** back and forward across the whole app
-  (tabs, library views, jumps in documents) from `←` `→` in the title
-  bar, keys and the mouse's side buttons; a ring marks where a jump lands;
-  every tab, the library included, comes back after a restart.
-- **Library search (2026-10-19):** every item's text is indexed (SQLite
-  FTS5; trigrams for Chinese, Japanese and Korean) in resumable steps, and
-  the library tab's field searches it, grouped by item with page passages
-  (04n). Search by meaning is offered with its size, downloaded resumably
-  (04o): llama.cpp's own `llama-server` build and EmbeddingGemma 2, run on
-  loopback, mixed with keywords by z-scores. The assistant searches the
-  library and cites `glyphst://` passages; asking with no document open
-  asks the library (05 · ask the library). On the Meteor Lake Arc the
-  model embeds about 5.5 passages a second (3.3 on the CPU); on the
-  labelled set meaning lifts paraphrase queries from R@1 0.38 to 0.88.
-  A reranker (bge-reranker-v2-m3, 636 MB, off until turned on in
-  Settings) rereads the best 30 passages in about 0.4 s and lifts
-  weak keyword matches. The assistant's search uses meaning and the
-  reranker too. Opened passages are kept (locally, forgettable) as a
-  labelled set, and `glyphst-reader --eval-search` measures every run
-  on the user's own index.
-- **Knowledge layer (2026-10-20):** concept pages written on request
-  (from suggested topics: groups of papers close in meaning, tags, or
-  the user's own) by the main model with the library's search, every
-  claim citing a passage it read and checked before anything is
-  written; read in the Reader (04p, 04q, cost first in 04s), edited in
-  Obsidian, kept or undone. Related items are suggested from meaning
-  and reviewed with ✓ / ×; backlinks from every note in the vault, the
-  user's included; `[ask]` continues an item's conversation; citations
-  clicked in other apps open the passage in the running Reader.
-- **Library sync (2026-10-20):** the library syncs between computers
-  through each computer's own journal of changes in the library folder,
-  merged field by field (the later edit wins; a removal wins over an
-  edit): carried by a sync tool (Syncthing, iCloud, Dropbox) or mirrored
-  by Glyphst to WebDAV or S3 (Cloudflare R2, Backblaze B2), PDFs and the
-  notes vault included. Catalog, collections, tags, highlights, notes,
-  bookmarks, AI results and the knowledge layer sync; one file added on
-  two computers is one item, a collection made on both is one; vault
-  notes are the same bytes on every computer; a note changed on both is
-  kept twice. Settings › Library › sync (07s) shows each computer and the
-  conflicts; choosing a folder others sync asks to join (04t).
+- **Focused reader & navigation:** back and forward across tabs, home, and
+  jumps in documents from `←` `→` in the title bar, keys and the mouse's side
+  buttons; a ring marks where a jump lands; open tabs return after a restart.
+  The Zotero-style library (`metadata`, `vault`, `search`, `embed`, `sync`,
+  `zotero-import`, `library`) and reading activity views were removed in favor
+  of a flat `glyphst-store` (`store.redb`) keeping per-file state and history.
 - **Before M7:** selections run across pages (a drag follows the pointer
   onto other pages, Shift+click extends; copy, highlights, notes,
   translation and the assistant get all of it); typing Chinese or
@@ -185,9 +124,6 @@ Known gaps:
   the library path (NixOS without nix-ld). The OCR path has no end-to-end
   test against a fake provider, and the in-session retries of a busy OCR
   service show no countdown in the page list.
-- Search by meaning's Qwen3 models have no measurement on the labelled set
-  yet (Qwen3-Embedding-0.6B ran by hand); a newly chosen embedder reads
-  the whole library again.
 - A region is one page's; the overview selects no pages for it.
   The change log of agents' edits lives while the app runs (saved chats
   keep their trace, not their undo list), and picture pasting needs
@@ -212,61 +148,24 @@ Known gaps:
   user's checks that a key set in the Reader is found again after a
   restart, and of a ChatGPT Subscription sign-in, are pending. Editing an
   effect file while the Reader runs (the reload) is also checked by hand.
-- Library: the Zotero import leaves out EPUB annotations, rotated pages'
-  highlights and relations to other libraries (groups). A merged item's
-  note stays in the vault, unlinked. The right-click menus are checked by
-  building them, not by screenshots (a scripted run cannot right-click),
-  and dragging papers onto collections only by hand. The AI pass, the
-  lookups, the import and merging are checked by tests on fakes and by
-  screenshots; a real Zotero library and real providers are not yet
-  checked by hand. Going back and forward to each kind of place, a
-  restart that brings the library back, and the jump ring are checked by
-  hand only (scripted runs keep no session and wait for still frames).
-- Library search: pages with almost no text are marked for OCR or image
-  embedding but not searched. The engine has run by hand only on this
-  Linux machine: macOS (Metal) and Windows (Vulkan) are untried, and an
-  engine left by a killed app is stopped only at the next start there
-  (Linux ties it to the app). On a small real index meaning still costs
-  known-item queries (R@1 0.70 against keywords' 0.90, partly word-salad
-  queries); z-scores against RRF and the meaning weight wait for the
-  user's opened log (`--eval-search`).
-- Knowledge layer: pages have been written only by the fake model in
-  tests; a real model's citations, the page prompt and the cost estimate
-  are untried. Topic groups come from mean vectors (long books blur) with
-  thresholds untuned on a real library. Registering the glyphst://
-  handler from the Reader is Linux only (the macOS app and the Windows
-  installer declare it themselves); it is untried by hand, and a
-  forwarded link may not raise the window under Wayland. A page has no in-app editor (by choice).
-- Library sync: checked by tests on fakes (two stores through a journal
-  folder, an in-process S3); a real Syncthing folder, R2 or B2 bucket and
-  WebDAV server are untried by hand (an ignored test runs against a
-  bucket given `GLYPHST_SYNC_S3_*`). Reading positions, chats and
-  settings wait for a Glyphst account. Linked files' records sync but
-  not the files. A first mirror of a large library holds the sync
-  thread's exports until it is done. Tombstones are kept forever; a
-  journal is compacted past 200 segments or 8 MB. macOS and Windows
-  are untried (the keychain there especially).
 - The wallpaper is written to the GPU in one go when chosen (a 4K image
   can cost a frame then), and Solid colour's preview card shows its
   manifest colour rather than the theme's.
 - Packages (`script/bundle`): the macOS app is signed ad hoc, not with a
   Developer ID or notarized (that needs an Apple Developer account, and an
   entitlement that lets the hardened runtime load the downloaded ONNX
-  Runtime and llama.cpp); the Windows installer and executable are
-  unsigned. On Windows every document or link opened from Explorer starts
+  Runtime); the Windows installer and executable are
+  unsigned. On Windows every document opened from Explorer starts
   a Reader of its own (no single instance there). The DMG has no
   background or icon layout. Opening documents from Finder (the
   application delegate in `macos_open.rs`) and the installer's Open With
   and uninstall are checked by building them, not yet by hand on a Mac or
   a Windows machine.
 
-**Next step:** the user picks the next milestone. Candidates: scanned
-pages (EmbeddingGemma 2's vision part, or OCR); a Glyphst account for
-settings, reading positions and chats (another transport for the sync's
-journal); then, from the gaps above, restoring translation
-sessions from the cache, and a dense page's
-first load (MuPDF's interpretation
-dominates; only a faster content-stream reader would cut it).
+**Next step:** the user picks the next milestone. Candidates from the gaps
+above: restoring translation sessions from the cache, EPUB background relayout,
+and a dense page's first load (MuPDF's interpretation dominates; only a faster
+content-stream reader would cut it).
 
 **Done when:** the chosen milestone works with tests, `check.sh quick`
 passes, and the bench still shows no frames over 25 ms.
@@ -275,82 +174,50 @@ passes, and the bench still shows no frames over 25 ms.
 
 **Owner:** `pdf-gpu`.
 
-**Current evidence:** Highly-Efficient-PDF-Renderer (the workspace's
-`../references/Highly-Efficient-PDF-Renderer`, read at v0.1.65, 3c2dbd1) is
-the model for `pdf-gpu`'s zoom. Ported so far: the margin selection
-(ff69ebb), thumbnails drawn from GPU pages, analytic fill coverage
-(8d41b7b, 39848f9; bands as in `vectorFillBands.ts`) and fills and strokes
-in one ordered stream and pipeline (9debd42). Coverage brought the pdf.js
-corpus closer to MuPDF (mean difference at 1x, 90th percentile, 1.83 to
-1.71) and cut text-page preparation (tracemonkey 79 to 29 ms). By GPU pass
-time (`zoom_bench` `gpu_*_ms`, timestamps, median of two 240-frame runs) it
-costs little on drawings (Murietta p95 1.85 to ~2.0 ms, Lower Level
-unchanged) but text: tracemonkey p50 0.38 to 0.60 ms, 0.33 to 0.68 ms
-between 0.25x and 1x, from per-pixel edge loops. Spreading the ink of paths
-under 2.5 px (HEPR's small-glyph rule) did not help: most glyphs at those
-zooms are larger.
+**Current evidence:** Highly-Efficient-PDF-Renderer (reviewed at v0.2.6,
+`64bda9e`) is the model for `pdf-gpu`'s zoom. Ported so far: margin selection,
+thumbnails drawn from GPU pages, analytic fill coverage (banded, plus a
+multi-level 2D cell index with right-of-column closures for fills denser than
+32 edges per band), fills/strokes/glyphs in one ordered stream and pipeline,
+exact box-filtered pixel-area stroke AA with optional minimum stroke width
+floor, sparse multi-contour fill splitting, deduplicated glyph outlines and a
+per-page mipmapped `R8Unorm` glyph raster atlas for small upright glyphs,
+per-pixel 4×4 antialiased analytic clip chains, and single-sampled rendering
+(`SAMPLE_COUNT = 1`).
 
-What a text pixel costs (`zoom_bench` `coverage_work`, a CPU model of
-each pixel's edge reads): at 0.25x-1x a tracemonkey pixel sums 13-17
-edges of glyphs of 19-28 edges, so neither HEPR's cell index (13-18:
-HEPR itself indexes only paths of 24+ segments) nor quadratic edges
-(24-47 line-equivalents: coarse levels flatten a glyph into fewer lines
-than it has curves) would cut it. Mesa's per-draw times
-(`INTEL_MEASURE=draw`) at 0.5x put the text draw at 54-75 us with lyon
-and 577-909 us with coverage (first frames). Even with edges made up in
-the shader instead of read it takes 244-377 us. So it is arithmetic: each
-edge is ~30-40 instructions, and on this small GPU (Intel Arc, Meteor
-Lake) glyph triangles of a few pixels leave most of each SIMD16 thread
-empty. These did not help: reordering same-colour fills (pixel-shader
-ordering is not the cause), reading edges from a texture as HEPR does,
-reading four edges ahead, skipping pixels outside the path, and a tighter
-quad margin. One triangle per glyph instead of two may save ~10%.
-Tessellating fills under 8 px on the levels serving scales up to 1
-restores the GPU time below 0.5x (0.79 to 0.38 ms at 0.25x) but not at
-1x, and takes text further from MuPDF (0.06 to 0.21 at 0.25x). GPU time
-varies ~30% run to run with the clock (800-1,650 of 2,350 MHz):
-compare variants alternately, over several runs.
-
-Still to port or find:
-- HEPR's glyph raster atlas (`textRasterAtlas.ts`): each distinct glyph
-  drawn once at ~96 px and sampled when small, which needs glyph identity
-  (font and glyph id) kept through capture.
-- HEPR's cell index (`vectorCellIndex.ts`, `vectorCellShaders.ts`) for
-  large drawing paths; it does not bound glyphs.
-- Per-pixel clip tests instead of stencil push/pop (`vectorClipShaders.ts`):
-  Murietta's remaining draws are 1,644 stencil clip pairs per level.
-  Coverage clips would also allow dropping MSAA.
+Still to consider:
+- Large unsplit sparse fills (e.g. hollow vector diagrams that fail the 60%
+  area split threshold) still fall back to `lyon` tessellation and are
+  1×-sampled after dropping MSAA; routing them through cell-indexed quads or
+  per-edge AA would smooth their edges.
 - Reordering paints that commute (`vectorPageDrawScheduler.ts`), reusable
-  stencil patterns (b6a755c), and smoothed one-pixel stroke coverage for
-  thumbnails (178588b): GPU thumbnails of Murietta are darker than MuPDF's.
+  stencil patterns (`b6a755c`), and checking whether quadratic segments improve
+  exact-zoom curved paths over flattened lines.
+- Prepared-level disk caching remains intentionally deferred (only captured
+  `VectorPage` v3 files are cached).
 
-**Next step:** the user decides between a glyph atlas for small text and
-accepting the text cost (about 0.2-0.35 ms GPU at 0.25x-1x, inside a
-120 Hz frame), measured by `zoom_bench` GPU time on tracemonkey, Murietta
-and Lower Level.
+**Next step:** keep tracking HEPR releases and verify against the full 100-file
+pdf.js corpus when available; investigate sparse-fill AA only if a real
+document shows visible aliasing or exceeds the 1% corpus diff threshold.
 
-**Done when:** tracemonkey's GPU p50 is within 10% of its 0.38 ms before
-coverage fills, the drawings are no slower, and the corpus keeps its mean
-differences.
+**Done when:** changes keep corpus diff budgets clean and improve or preserve
+`zoom_bench` GPU frame time across CAD drawings and text papers.
 
 ## 3. Dependency audit follow-up
 
 **Owner:** Workspace dependency maintenance.
 
 **Current evidence:** [.cargo/audit.toml](.cargo/audit.toml) and the
-[architecture rationale](ARCHITECTURE.md#dependency-audit) retain two quick-xml
-exceptions. An audit on 2026-10-13, after GPUI was removed, reports eight
-allowed warnings: unmaintained `bincode`, `cgmath`, `paste`, `rustybuzz`,
-`ttf-parser`, `unsafe-libyaml` and `yaml-rust`, plus cgmath advisory
-RUSTSEC-2026-0197 (`instant` and `rustls-pemfile` went with GPUI). quick-xml
-0.38.4 is still reachable only through Typst 0.15.1, the latest release.
-Since 2026-10-24 three zip 8.6.0 exceptions (RUSTSEC-2026-0367, -0368,
--0369) cover oar-ocr 0.10.1, which only reads Indra's pinned `.npz` files and
-never calls the extract functions they concern; remove them when oar-ocr
-moves to zip 9.
+[architecture rationale](ARCHITECTURE.md#dependency-audit) retain two
+`quick-xml` exceptions (`RUSTSEC-2026-0194`, `-0195`). `quick-xml 0.38.4` is
+still reachable only through Typst 0.15.1, the latest release. The three
+earlier `zip` 8.6.0 exceptions (`RUSTSEC-2026-0367`, `-0368`, `-0369`) were
+removed after upgrading `oar-ocr` to 0.12.0 (`zip` 9). `zbus` 6.7.0 is used by
+`reader` (matching `oo7` 0.7), while `zbus` 5 remains transitively via
+`accesskit_unix`.
 
 **Next step:** Refresh advisories and identify the currently reachable dependency
-paths. When the pinned Typst chain supports a fixed quick-xml version (at least
+paths. When the pinned Typst chain supports a fixed `quick-xml` version (at least
 0.41 for the reviewed advisories), make the smallest compatible update and
 remove the corresponding exceptions. Handle remaining warnings by owner/path.
 
@@ -360,14 +227,13 @@ Do not add ignores merely to obtain a clean summary.
 
 ## 4. Layout analysis on MuPDF text
 
-**Owner:** `pdf` (with `pdf-translation` and `search` as users).
+**Owner:** `pdf` (with `pdf-translation` as a user).
 
-**Current evidence:** Translation and the library index keep MuPDF's block
-order as-is (`pdf-translation/src/native/extraction.rs` sets
-`reading_order` from the block index; `pdf/src/text.rs` flattens lines), so
-two-column papers can interleave. Running heads, footers and page numbers
-are classed by fixed page fractions (`native.rs` `classify_native_role`) and
-go into FTS5 and the embeddings unfiltered. Firecrawl's
+**Current evidence:** Translation keeps MuPDF's block order as-is
+(`pdf-translation/src/native/extraction.rs` sets `reading_order` from the block
+index; `pdf/src/text.rs` flattens lines), so two-column papers can interleave.
+Running heads, footers and page numbers are classed by fixed page fractions
+(`native.rs` `classify_native_role`). Firecrawl's
 [pdf-inspector](https://github.com/firecrawl/pdf-inspector) (MIT) solves
 these on positioned text: column gutters from an occupancy histogram with
 relative valleys, XY-cut and Y-bands (`src/extractor/layout.rs`),
@@ -378,9 +244,7 @@ pages (`src/markdown/furniture.rs`), document-wide heading tiers
 
 **Next step:** Port column detection and header/footer stripping onto
 MuPDF lines in `crates/pdf`, used by the translation extractor's reading
-order and by `PageText` for search chunks; then heading tiers for chunk
-sections when the outline is missing.
+order; then heading tiers when the outline is missing.
 
-**Done when:** Two-column samples in `pdf-samples/` translate and index in
-column order, running heads leave the index, and the corpus and search
-tests still pass.
+**Done when:** Two-column samples translate in column order and `corpus` and
+translation tests still pass.

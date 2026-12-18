@@ -501,7 +501,7 @@ pub enum SessionStatus {
 #[derive(Clone, Debug, Default)]
 pub struct SessionOptions {
     pub retry: bool,
-    pub ocr: Option<glyphst_library::DocumentOcr>,
+    pub ocr: Option<glyphst_store::DocumentOcr>,
 }
 
 /// Blocks a page's new preview shows translated, to reveal.

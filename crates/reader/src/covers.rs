@@ -67,7 +67,8 @@ impl Covers {
         while let Ok((path, image)) = self.done.try_recv() {
             let cover = match image {
                 Some(image) => {
-                    let aspect = image.size[0] as f32 / image.size[1].max(1) as f32;
+                    let [w, h] = image.resolution();
+                    let aspect = w as f32 / h.max(1) as f32;
                     let name = format!("cover:{}", path.display());
                     let tint = tint(&image);
                     Cover::Ready(
@@ -119,7 +120,7 @@ impl Covers {
 
 fn tint(image: &egui::ColorImage) -> Option<egui::Color32> {
     let (mut sum, mut weight) = ([0.0f64; 3], 0.0f64);
-    for pixel in image.pixels.iter().step_by(7) {
+    for pixel in image.pixels().iter().step_by(7) {
         let [r, g, b, _] = pixel.to_array();
         let chroma = f64::from(r.max(g).max(b) - r.min(g).min(b)) / 255.0;
         let w = chroma * chroma;
@@ -128,7 +129,7 @@ fn tint(image: &egui::ColorImage) -> Option<egui::Color32> {
         sum[2] += f64::from(b) * w;
         weight += w;
     }
-    let count = (image.pixels.len() / 7).max(1) as f64;
+    let count = (image.pixels().len() / 7).max(1) as f64;
     if weight / count < 0.01 {
         return None;
     }
@@ -199,11 +200,11 @@ mod tests {
         fs::write(&pdf, glyphst_pdf::test_pdf::text_pdf(&["a cover"])).unwrap();
         let covers = dir.join("covers");
         let rendered = load_or_render(&covers, &pdf).unwrap();
-        assert_eq!(rendered.size[0], WIDTH as usize);
+        assert_eq!(rendered.resolution()[0], WIDTH as usize);
         let file = cache_file(&covers, &pdf).unwrap();
         assert!(file.exists());
         let cached = load_or_render(&covers, &pdf).unwrap();
-        assert_eq!(cached.size, rendered.size);
+        assert_eq!(cached.resolution(), rendered.resolution());
         assert!(load_or_render(&covers, &dir.join("missing.pdf")).is_none());
         let _ = fs::remove_dir_all(&dir);
     }

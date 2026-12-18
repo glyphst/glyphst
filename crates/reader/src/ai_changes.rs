@@ -5,9 +5,9 @@
 
 use glyphst_agent_host::scratch::{FileChanges, Scratch};
 use glyphst_ai::tools::{ToolContext, ToolOrigin};
-use glyphst_library::{LibraryEdit, LibraryStore, is_edit_conflict};
+use glyphst_store::{ReaderStore, StoreEdit, is_edit_conflict};
 
-use crate::{theme::Tokens, vault_blocks::VaultBlockEdit};
+use crate::theme::Tokens;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeState {
@@ -31,25 +31,22 @@ pub struct Change {
 /// What a change changed.
 #[derive(Clone, Debug)]
 pub enum ChangeTarget {
-    Library(LibraryEdit),
+    Store(StoreEdit),
     /// Files an external agent wrote in a document's working folder.
     Files {
         scratch: Scratch,
         changes: FileChanges,
     },
-    /// A block an agent wrote in a vault note.
-    VaultBlock(VaultBlockEdit),
 }
 
 impl Change {
     pub fn label(&self) -> String {
         let what = match &self.target {
-            ChangeTarget::Library(edit) => edit.describe(),
+            ChangeTarget::Store(edit) => edit.describe(),
             ChangeTarget::Files { changes, .. } => match changes.files.as_slice() {
                 [file] => format!("Changed {file}"),
                 files => format!("Changed {} files: {}", files.len(), files.join(", ")),
             },
-            ChangeTarget::VaultBlock(edit) => edit.describe(),
         };
         match &self.origin {
             ToolOrigin::Builtin => what,
@@ -77,16 +74,9 @@ pub struct ChangeLog {
 }
 
 impl ChangeLog {
-    pub fn record(&mut self, context: &ToolContext, edits: Vec<LibraryEdit>) {
+    pub fn record(&mut self, context: &ToolContext, edits: Vec<StoreEdit>) {
         for edit in edits {
-            self.push(context, ChangeTarget::Library(edit));
-        }
-    }
-
-    /// Records the blocks a call wrote in vault notes.
-    pub fn record_vault(&mut self, context: &ToolContext, edits: Vec<VaultBlockEdit>) {
-        for edit in edits {
-            self.push(context, ChangeTarget::VaultBlock(edit));
+            self.push(context, ChangeTarget::Store(edit));
         }
     }
 
@@ -139,12 +129,12 @@ impl ChangeLog {
     }
 
     /// Reverts one change; an error says why it could not be.
-    pub fn undo(&mut self, id: u64, library: &mut LibraryStore) -> Result<(), String> {
+    pub fn undo(&mut self, id: u64, library: &mut ReaderStore) -> Result<(), String> {
         self.set(id, ChangeState::Reverted, library)
     }
 
     /// Makes a reverted change again.
-    pub fn redo(&mut self, id: u64, library: &mut LibraryStore) -> Result<(), String> {
+    pub fn redo(&mut self, id: u64, library: &mut ReaderStore) -> Result<(), String> {
         self.set(id, ChangeState::Applied, library)
     }
 
@@ -152,7 +142,7 @@ impl ChangeLog {
         &mut self,
         id: u64,
         state: ChangeState,
-        library: &mut LibraryStore,
+        library: &mut ReaderStore,
     ) -> Result<(), String> {
         let change = self
             .changes
@@ -163,8 +153,8 @@ impl ChangeLog {
             return Ok(());
         }
         let result = match (&change.target, state) {
-            (ChangeTarget::Library(edit), ChangeState::Reverted) => library.revert_edit(edit),
-            (ChangeTarget::Library(edit), ChangeState::Applied) => library.reapply_edit(edit),
+            (ChangeTarget::Store(edit), ChangeState::Reverted) => library.revert_edit(edit),
+            (ChangeTarget::Store(edit), ChangeState::Applied) => library.reapply_edit(edit),
             (ChangeTarget::Files { scratch, changes }, state) => {
                 let (expected, target) = match state {
                     ChangeState::Reverted => (&changes.after, &changes.before),
@@ -180,28 +170,6 @@ impl ChangeLog {
                     }
                     Err(error) => Err(error),
                 }
-            }
-            (ChangeTarget::VaultBlock(edit), state) => {
-                let (expected, target) = match state {
-                    ChangeState::Reverted => (&edit.after, &edit.before),
-                    ChangeState::Applied => (&edit.before, &edit.after),
-                };
-                // Refused when the block changed since: say so as for the
-                // others.
-                return match crate::vault_blocks::write_block(
-                    library,
-                    edit.item,
-                    &edit.path,
-                    &edit.name,
-                    expected.as_deref(),
-                    target.as_deref(),
-                ) {
-                    Ok(()) => {
-                        change.state = state;
-                        Ok(())
-                    }
-                    Err(error) => Err(format!("“{}”: {error}", change.label())),
-                };
             }
         };
         match result {
@@ -221,7 +189,7 @@ impl ChangeLog {
     /// ones that changed since are left and reported.
     pub fn undo_where(
         &mut self,
-        library: &mut LibraryStore,
+        library: &mut ReaderStore,
         filter: impl Fn(&Change) -> bool,
     ) -> Vec<String> {
         let ids = self
@@ -350,7 +318,7 @@ impl ChangeLog {
 mod tests {
     use std::path::Path;
 
-    use glyphst_library::{HighlightColor, HighlightRect};
+    use glyphst_store::{HighlightColor, HighlightRect};
 
     use super::*;
 
@@ -359,7 +327,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("glyphst-reader-changes-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        let mut library = LibraryStore::open_for_test(directory.join("library.redb")).unwrap();
+        let mut library = ReaderStore::open_for_test(directory.join("library.redb")).unwrap();
         let document = Path::new("/tmp/changes.pdf");
         let rect = HighlightRect {
             page_idx: 0,

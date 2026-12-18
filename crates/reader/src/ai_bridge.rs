@@ -1,4 +1,4 @@
-//! Tools that need the app (tabs, the library, the view) run on the UI
+//! Tools that need the app (tabs, annotations, the view) run on the UI
 //! thread: the agent's worker sends a [`UiCall`] and waits for the reply,
 //! and the app answers calls between frames, also while its window is
 //! hidden.
@@ -12,7 +12,7 @@ use glyphst_ai::{
     agent::{AgentToolCall, AgentToolDefinition, AgentToolResult},
     tools::{Tool, ToolContext, ToolEffect, ToolRegistry},
 };
-use glyphst_library::LibraryEdit;
+use glyphst_store::StoreEdit;
 use serde_json::{Value, json};
 
 use crate::ai_tools::document_id_property;
@@ -28,14 +28,12 @@ pub struct UiCall {
     pub reply: Sender<UiReply>,
 }
 
-/// What a call did: its result for the model, and the library edits it
-/// made (for the change log).
+/// What a call did: its result for the model, and the edits it made (for
+/// the change log).
 #[derive(Debug, Default)]
 pub struct UiOutput {
     pub text: String,
-    pub edits: Vec<LibraryEdit>,
-    /// Blocks it wrote in vault notes.
-    pub vault: Vec<crate::vault_blocks::VaultBlockEdit>,
+    pub edits: Vec<StoreEdit>,
 }
 
 impl From<String> for UiOutput {
@@ -197,7 +195,7 @@ static SPECS: &[Spec] = &[
     },
     Spec {
         name: "list_documents",
-        description: "List the open documents (with ids for other tools) and the library's recently read books (with library ids for open_document).",
+        description: "List the open documents (with ids for other tools) and recently opened files (with paths for open_document).",
         effect: ToolEffect::Read,
         properties: none,
         required: &[],
@@ -206,7 +204,7 @@ static SPECS: &[Spec] = &[
     },
     Spec {
         name: "get_document_info",
-        description: "Get a document's details: title, authors and other metadata, pages, the current page and section, its library entry (status, year, abstract, note), and how many annotations it has.",
+        description: "Get a document's details: title, authors and other metadata, pages, the current page and section, and how many annotations it has.",
         effect: ToolEffect::Read,
         properties: none,
         required: &[],
@@ -241,24 +239,6 @@ static SPECS: &[Spec] = &[
         describe: |_| "Listed the annotations".into(),
     },
     Spec {
-        name: "open_at",
-        description: "Open a library item at a page, or at a passage search_library found (chunk_id), and show it to the user.",
-        effect: ToolEffect::Navigate,
-        properties: || {
-            json!({
-                "library_id": {"type": "string", "description": "lib_12; not needed with chunk_id"},
-                "page": {"type": "integer", "minimum": 1},
-                "chunk_id": {"type": "string", "description": "c_381"}
-            })
-        },
-        required: &[],
-        document: false,
-        describe: |arguments| match arguments["page"].as_u64() {
-            Some(page) => format!("Opened page {page}"),
-            None => "Opened the passage".into(),
-        },
-    },
-    Spec {
         name: "list_commands",
         description: "List the reader's commands (ids for run_command), with whether each can run now.",
         effect: ToolEffect::Read,
@@ -287,15 +267,10 @@ static SPECS: &[Spec] = &[
     },
     Spec {
         name: "open_document",
-        description: "Open a library book (library_id from list_documents or search_library) or a file path in a tab, and make it active. Returns its document id.",
+        description: "Open a file path in a tab, and make it active. Returns its document id.",
         effect: ToolEffect::Navigate,
-        properties: || {
-            json!({
-                "library_id": {"type": "string"},
-                "path": {"type": "string"}
-            })
-        },
-        required: &[],
+        properties: || json!({"path": {"type": "string"}}),
+        required: &["path"],
         document: false,
         describe: |_| "Opened a document".into(),
     },
@@ -368,322 +343,13 @@ static SPECS: &[Spec] = &[
             )
         },
     },
-    Spec {
-        name: "set_reading_status",
-        description: "Set a library book's reading status. The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_id": {"type": "string", "description": "The book's library id; the document's book when omitted"},
-                "status": {"type": "string", "enum": ["to_read", "reading", "read"]}
-            })
-        },
-        required: &["status"],
-        document: true,
-        describe: |arguments| {
-            format!(
-                "Marked the book as {}",
-                text_of(arguments, "status").replace('_', " ")
-            )
-        },
-    },
-    Spec {
-        name: "set_library_note",
-        description: "Replace a library book's own note (not an annotation). The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_id": {"type": "string", "description": "The book's library id; the document's book when omitted"},
-                "note": {"type": "string"}
-            })
-        },
-        required: &["note"],
-        document: true,
-        describe: |_| "Edited the book's note".into(),
-    },
-    Spec {
-        name: "get_library_item",
-        description: "Get a library item in full: its metadata and identifiers, where the metadata came from, tags and collections (the AI's marked with whether the user kept them), the AI summary and key points, its file and its note in the vault.",
-        effect: ToolEffect::Read,
-        properties: || json!({"library_id": library_id_property()}),
-        required: &[],
-        document: true,
-        describe: |_| "Read the library item".into(),
-    },
-    Spec {
-        name: "list_library",
-        description: "List library items, newest first or as the view sorts them. `query` takes words plus by:author, tag:name, year:2020 or year:>2019. Returns library ids with title, authors, year, status and tags.",
-        effect: ToolEffect::Read,
-        properties: || {
-            json!({
-                "view": {"type": "string", "enum": ["all", "recent", "unfiled", "missing", "trash"]},
-                "collection": {"type": "string", "description": "A collection path such as Machine learning/LLMs"},
-                "query": {"type": "string"},
-                "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
-            })
-        },
-        required: &[],
-        document: false,
-        describe: |arguments| match arguments["collection"].as_str() {
-            Some(collection) => format!("Listed {collection}"),
-            None => "Listed the library".into(),
-        },
-    },
-    Spec {
-        name: "list_library_vocabulary",
-        description: "List the library's tags and collection paths with how many items each has, to reuse their spelling before tagging or filing.",
-        effect: ToolEffect::Read,
-        properties: || json!({}),
-        required: &[],
-        document: false,
-        describe: |_| "Read the library's tags and collections".into(),
-    },
-    Spec {
-        name: "read_vault_note",
-        description: "Read a library item's Markdown note in the vault (frontmatter, the AI summary block and the user's notes).",
-        effect: ToolEffect::Read,
-        properties: || json!({"library_id": library_id_property()}),
-        required: &[],
-        document: true,
-        describe: |_| "Read the item's note".into(),
-    },
-    Spec {
-        name: "update_library_item",
-        description: "Correct a library item's metadata. Only the fields given change, and they are then kept from lookups and the AI pass. The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_id": library_id_property(),
-                "title": {"type": "string"},
-                "authors": {"type": "array", "items": {"type": "string"}},
-                "year": {"type": "integer"},
-                "kind": {"type": "string", "enum": ["paper", "book", "other"]},
-                "publication": {"type": "string", "description": "The journal, proceedings or repository"},
-                "publisher": {"type": "string"},
-                "abstract": {"type": "string"},
-                "language": {"type": "string"},
-                "doi": {"type": "string"},
-                "arxiv": {"type": "string"},
-                "isbn": {"type": "string"}
-            })
-        },
-        required: &[],
-        document: true,
-        describe: |_| "Edited the item's details".into(),
-    },
-    Spec {
-        name: "set_item_tags",
-        description: "Set a library item's tags (names; missing ones are created). Tags the user added stay whatever you pass; only tags an AI added are removed when left out. Prefer the spellings list_library_vocabulary returns. The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_id": library_id_property(),
-                "tags": {"type": "array", "items": {"type": "string"}}
-            })
-        },
-        required: &["tags"],
-        document: true,
-        describe: |arguments| {
-            let tags = string_list(arguments, "tags");
-            format!("Tagged it {}", tags.join(", "))
-        },
-    },
-    Spec {
-        name: "set_item_collections",
-        description: "Replace the collections a library item is in, as paths such as Machine learning/LLMs (missing ones are created). The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_id": library_id_property(),
-                "collections": {"type": "array", "items": {"type": "string"}}
-            })
-        },
-        required: &["collections"],
-        document: true,
-        describe: |arguments| {
-            let collections = string_list(arguments, "collections");
-            match collections.as_slice() {
-                [] => "Took it out of its collections".into(),
-                _ => format!("Filed it in {}", collections.join(", ")),
-            }
-        },
-    },
-    Spec {
-        name: "add_library_item",
-        description: "Add a PDF or EPUB on this computer to the library, linked where it is. Its metadata is looked up and the AI pass runs as the user set them. Returns its library id.",
-        effect: ToolEffect::Mutate,
-        properties: || json!({"path": {"type": "string", "description": "An absolute path"}}),
-        required: &["path"],
-        document: false,
-        describe: |arguments| format!("Added {} to the library", text_of(arguments, "path")),
-    },
-    Spec {
-        name: "enrich_library_items",
-        description: "Queue the library model's pass (summary, key points, tags, collection) for up to 20 items, run again even when it ran before. Returns the estimated tokens; the work happens in the background.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 20}
-            })
-        },
-        required: &["library_ids"],
-        document: false,
-        describe: |arguments| {
-            format!(
-                "Queued the AI pass for {} items",
-                string_list(arguments, "library_ids").len()
-            )
-        },
-    },
-    Spec {
-        name: "merge_library_items",
-        description: "Merge a duplicate into the item it duplicates: `keep` takes the other's files, tags, collections, related items and empty fields, and the other goes. get_library_item names likely duplicates. The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "keep": {"type": "string", "description": "The library id that stays (lib_12)"},
-                "absorb": {"type": "string", "description": "The library id merged into it"}
-            })
-        },
-        required: &["keep", "absorb"],
-        document: false,
-        describe: |arguments| {
-            format!(
-                "Merged {} into {}",
-                text_of(arguments, "absorb"),
-                text_of(arguments, "keep")
-            )
-        },
-    },
-    Spec {
-        name: "set_related_items",
-        description: "Replace the items related to a library item (library ids; the link goes both ways). The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_id": library_id_property(),
-                "related": {"type": "array", "items": {"type": "string"}}
-            })
-        },
-        required: &["related"],
-        document: true,
-        describe: |arguments| {
-            format!(
-                "Linked it to {} related items",
-                string_list(arguments, "related").len()
-            )
-        },
-    },
-    Spec {
-        name: "update_vault_note_block",
-        description: "Write your own block in a library item's vault note, such as agent-claude: Markdown placed before the user's notes, between glyphst markers. Only agent- blocks; empty content takes yours out. Refused when the user edited the block. The user can undo it.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "library_id": library_id_property(),
-                "block": {"type": "string", "description": "agent- and a short name, such as agent-claude"},
-                "content": {"type": "string", "description": "Markdown; empty removes the block"}
-            })
-        },
-        required: &["block", "content"],
-        document: true,
-        describe: |arguments| format!("Wrote the {} block", text_of(arguments, "block")),
-    },
-    Spec {
-        name: "write_concept_page",
-        description: "Ask to write a concept page in the user's vault: a topic researched across library items, every claim citing a passage. The user sees the cost and confirms first; the page is written in the background and appears in Library › pages. Give library_ids to write it from those items, else the library's search finds them.",
-        effect: ToolEffect::Mutate,
-        properties: || {
-            json!({
-                "topic": {"type": "string", "description": "The page's title, such as attention mechanisms"},
-                "library_ids": {"type": "array", "items": {"type": "string"}, "description": "Items to write it from (lib_12)"}
-            })
-        },
-        required: &["topic"],
-        document: false,
-        describe: |arguments| format!("Asked to write a page on “{}”", text_of(arguments, "topic")),
-    },
 ];
-
-fn library_id_property() -> Value {
-    json!({"type": "string", "description": "The item's library id (lib_12); the document's item when omitted"})
-}
-
-/// The strings of an array argument.
-pub fn string_list(arguments: &Value, key: &str) -> Vec<String> {
-    arguments[key]
-        .as_array()
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
 #[cfg(test)]
 mod tests {
     use std::thread;
 
     use super::*;
-
-    /// The library tools are in the registry the assistant and the MCP
-    /// server list, the edits as changes the user can undo.
-    #[test]
-    fn the_library_tools_are_offered_with_their_schemas() {
-        let ctx = egui::Context::default();
-        let (bridge, _calls) = UiBridge::new(&ctx);
-        let mut registry = ToolRegistry::new();
-        bridge.register(&mut registry);
-        for (name, effect) in [
-            ("get_library_item", ToolEffect::Read),
-            ("list_library", ToolEffect::Read),
-            ("list_library_vocabulary", ToolEffect::Read),
-            ("read_vault_note", ToolEffect::Read),
-            ("update_library_item", ToolEffect::Mutate),
-            ("set_item_tags", ToolEffect::Mutate),
-            ("set_item_collections", ToolEffect::Mutate),
-            ("add_library_item", ToolEffect::Mutate),
-            ("enrich_library_items", ToolEffect::Mutate),
-            ("merge_library_items", ToolEffect::Mutate),
-            ("set_related_items", ToolEffect::Mutate),
-            ("update_vault_note_block", ToolEffect::Mutate),
-            ("write_concept_page", ToolEffect::Mutate),
-        ] {
-            let tool = registry
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} is not offered"));
-            assert_eq!(tool.effect(), effect, "{name}");
-        }
-        let schema = registry
-            .get("set_item_tags")
-            .unwrap()
-            .definition()
-            .input_schema;
-        assert!(schema["properties"]["library_id"].is_object());
-        assert!(schema["properties"]["document_id"].is_object());
-        assert_eq!(schema["required"], json!(["tags"]));
-        assert_eq!(
-            registry.describe("set_item_tags", r#"{"tags": ["nlp", "rag"]}"#),
-            "Tagged it nlp, rag"
-        );
-        assert_eq!(
-            registry.describe("set_item_collections", r#"{"collections": []}"#),
-            "Took it out of its collections"
-        );
-        assert!(
-            registry
-                .get("list_library")
-                .unwrap()
-                .definition()
-                .input_schema["properties"]
-                .get("document_id")
-                .is_none()
-        );
-    }
 
     #[test]
     fn calls_reach_the_app_and_return_its_reply() {
@@ -697,6 +363,15 @@ mod tests {
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
         assert!(names.contains(&"add_highlight".to_string()));
+        assert!(registry.get("get_library_item").is_none());
+        assert_eq!(
+            registry
+                .get("open_document")
+                .unwrap()
+                .definition()
+                .input_schema["required"],
+            json!(["path"])
+        );
         assert!(names.iter().all(|name| registry.get(name).is_some()));
         let schema = registry
             .get("go_to_page")

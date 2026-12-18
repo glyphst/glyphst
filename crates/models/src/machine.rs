@@ -43,15 +43,6 @@ impl Machine {
             Task::TextRecognition if self.gpu.as_ref().is_some_and(|gpu| gpu.discrete) => {
                 "pp-ocrv6-medium"
             }
-            Task::Embedding
-                if self
-                    .gpu
-                    .as_ref()
-                    .and_then(|gpu| gpu.memory)
-                    .is_some_and(|memory| memory >= 8 * GIB) =>
-            {
-                "qwen3-embedding-4b"
-            }
             _ => catalog::default_for(task).id,
         };
         catalog::entry(id).unwrap_or_else(|| catalog::default_for(task))
@@ -114,8 +105,6 @@ mod tests {
             laptop.suggestion(Task::TextRecognition).id,
             "pp-ocrv6-small"
         );
-        assert_eq!(laptop.suggestion(Task::Embedding).id, "embeddinggemma-2");
-        assert_eq!(laptop.suggestion(Task::Rerank).id, "bge-reranker-v2-m3");
 
         let small = machine(4, 8, None);
         assert_eq!(small.suggestion(Task::TextRecognition).id, "pp-ocrv6-tiny");
@@ -136,8 +125,6 @@ mod tests {
             desktop.suggestion(Task::TextRecognition).id,
             "pp-ocrv6-medium"
         );
-        assert_eq!(desktop.suggestion(Task::Embedding).id, "qwen3-embedding-4b");
-        assert_eq!(desktop.suggestion(Task::Rerank).id, "bge-reranker-v2-m3");
         assert!(desktop.summary().contains("RTX 4070 (its own card)"));
     }
 }

@@ -12,12 +12,12 @@ use std::{
 
 use anyhow::Result;
 use glyphst_core::{DocumentLayout, SemanticTextAnchor};
-use glyphst_library::DocumentPosition;
 use glyphst_pdf::{
     text::{LinkTarget, PageLink, PageText},
     vector::{LayerImage, PageRect},
 };
 use glyphst_pdf_gpu::PreparedPage;
+use glyphst_store::DocumentPosition;
 
 use crate::{
     annotations::Annotations,
@@ -890,7 +890,7 @@ impl DocumentTab {
     /// A page's sidebar thumbnail and its size in pixels.
     pub fn thumbnail(&self, page: usize) -> Option<(egui::TextureId, egui::Vec2)> {
         self.thumbnails.get(&page).map(|thumbnail| match thumbnail {
-            Thumbnail::Raster(texture) => (texture.id(), texture.size_vec2()),
+            Thumbnail::Raster(texture) => (texture.id(), texture.resolution_vec2()),
             Thumbnail::Gpu { id, size } => (*id, egui::vec2(size[0] as f32, size[1] as f32)),
         })
     }
@@ -1093,22 +1093,6 @@ impl DocumentTab {
         {
             self.view.clamp(&self.layout, self.viewport);
             self.pending_anchor = Some((semantic.anchor.clone(), 0.0, self.view.origin));
-            self.resolve_pending_anchor();
-        }
-        self.land();
-    }
-
-    /// Goes to a passage the library's search found: its page and, in a
-    /// reflowed book (where pages depend on the layout), its words.
-    pub fn go_to_passage(&mut self, page: usize, anchor: Option<SemanticTextAnchor>) {
-        self.remember();
-        let page = page.min(self.layout.len().saturating_sub(1));
-        self.go_to_point(page, None);
-        if self.is_reflowed()
-            && let Some(anchor) = anchor
-        {
-            self.view.clamp(&self.layout, self.viewport);
-            self.pending_anchor = Some((anchor, 0.2, self.view.origin));
             self.resolve_pending_anchor();
         }
         self.land();

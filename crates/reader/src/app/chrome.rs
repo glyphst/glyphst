@@ -28,11 +28,6 @@ pub(super) struct StageChrome {
     pub tab_drag: Option<u64>,
     /// Where each document tab shown in the bar was drawn last frame.
     pub tab_rects: Vec<(usize, Rect)>,
-    /// Tabs whose file is being copied into the library.
-    pub adding: std::collections::HashSet<u64>,
-    /// When a tab's file came into the library (egui time), so its check
-    /// draws in.
-    pub added: std::collections::HashMap<u64, f64>,
 }
 
 /// What a split pane's header asked for.
@@ -236,15 +231,8 @@ impl ReaderApp {
         if presenting || self.bare() {
             return (animating, drawn);
         }
-        if !split
-            && let Some(breadcrumb) = layout.breadcrumb
-            && let Some(action) = self.breadcrumb(ui, breadcrumb, active)
-        {
-            let ctx = ui.ctx().clone();
-            if matches!(action, crate::library_tab::LibraryTabAction::AddOpened(_)) {
-                self.chrome.adding.insert(self.tabs[active].id);
-            }
-            self.library_tab_action(action, &ctx);
+        if !split && let Some(breadcrumb) = layout.breadcrumb {
+            self.breadcrumb(ui, breadcrumb, active);
         }
         if split {
             self.pane_dividers(ui, &dividers);
@@ -377,36 +365,9 @@ impl ReaderApp {
         }
     }
 
-    /// What the breadcrumb's library slot shows for tab `active`, if
-    /// anything: the library is in use and the document is one it takes.
-    pub(super) fn library_slot(&self, active: usize) -> Option<glyphst_ui::library_status::State> {
-        use glyphst_ui::library_status::State;
-        let tab = &self.tabs[active];
-        if !(self.persist || self.demo_library) || !crate::import::is_library_document(&tab.path) {
-            return None;
-        }
-        Some(if self.library.library_item_for_path(&tab.path).is_some() {
-            State::InLibrary {
-                since: self.chrome.added.get(&tab.id).copied(),
-            }
-        } else if self.chrome.adding.contains(&tab.id) || self.demo_adding {
-            State::Adding
-        } else {
-            State::Add
-        })
-    }
-
     /// The breadcrumb over the pages: the file and the outline path to the
-    /// current page, at the right what the overview or find has to say, and
-    /// the library slot (frames 02h): `[ + add to library ]` for a
-    /// document from outside the library, `✓ in library` for one in it.
-    /// Returns what a click on the slot asks for.
-    fn breadcrumb(
-        &self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        active: usize,
-    ) -> Option<crate::library_tab::LibraryTabAction> {
+    /// current page, and at the right what the overview or find has to say.
+    fn breadcrumb(&self, ui: &mut egui::Ui, rect: Rect, active: usize) {
         let tokens = Tokens::get(ui.ctx());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0, tokens.surface.to_opaque());
@@ -435,37 +396,7 @@ impl ReaderApp {
         };
         let font = theme::mono(11.0);
         let y = rect.center().y;
-        let mut action = None;
-        let mut meta_right = rect.right() - 12.0;
-        if let Some(state) = self.library_slot(active) {
-            use glyphst_ui::library_status::State;
-            let mut slot_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(rect.shrink2(vec2(8.0, 0.0)))
-                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
-            );
-            let response = glyphst_ui::library_status::show(&mut slot_ui, state);
-            meta_right = response.rect.left() - 16.0;
-            let item = self
-                .library
-                .library_item_for_path(&tab.path)
-                .map(|item| item.id);
-            use crate::library_tab::LibraryTabAction;
-            let (tip, clicked) = match (state, item) {
-                (State::Add, _) => (
-                    "copy it into the library folder; its highlights and place come along",
-                    Some(LibraryTabAction::AddOpened(vec![tab.path.clone()])),
-                ),
-                (State::InLibrary { .. }, Some(id)) => (
-                    "show it in the library",
-                    Some(LibraryTabAction::ShowInLibrary(id)),
-                ),
-                _ => ("copying it into the library", None),
-            };
-            if response.on_hover_text(tip).clicked() {
-                action = clicked;
-            }
-        }
+        let meta_right = rect.right() - 12.0;
         let meta_rect = ui_text::line(
             ui,
             pos2(meta_right, y),
@@ -536,7 +467,6 @@ impl ReaderApp {
             );
             x = part_rect.right() + 8.0;
         }
-        action
     }
 
     /// A split pane's header: `▌ file — p.4 / 15 — 100%` and a close
@@ -957,8 +887,6 @@ impl ReaderApp {
                 },
             );
             book_changed = changes.book;
-        } else if self.prefs.sidebar == SidebarTab::Item {
-            self.sidebar_item(&mut body, content, active, &ctx);
         } else {
             requests.extend(sidebar::show(
                 &mut body,
@@ -983,74 +911,7 @@ impl ReaderApp {
         self.pending_actions.extend(actions);
     }
 
-    /// The sidebar's item tab (frame 03b): the document's library card, or
-    /// an offer to add it.
-    fn sidebar_item(&mut self, ui: &mut egui::Ui, rect: Rect, active: usize, ctx: &egui::Context) {
-        let path = self.tabs[active].path.clone();
-        let Some(id) = self
-            .library
-            .library_item_for_path(&path)
-            .map(|item| item.id)
-        else {
-            let tokens = Tokens::get(ctx);
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("not in the library")
-                    .font(crate::theme::mono(12.0))
-                    .color(tokens.text_2),
-            );
-            ui.add_space(6.0);
-            if ui
-                .add(glyphst_ui::button::Button::bracket("add to library"))
-                .clicked()
-            {
-                self.chrome.adding.insert(self.tabs[active].id);
-                self.library_tab_action(
-                    crate::library_tab::LibraryTabAction::AddOpened(vec![path]),
-                    ctx,
-                );
-            }
-            return;
-        };
-        let docs = crate::home::documents(&self.library, &self.prefs.page_counts);
-        let progress = self.library_progress();
-        let vault = self
-            .prefs
-            .library
-            .vault_root(self.library.files_root(), self.library.files_root_chosen());
-        let card = Rect::from_min_max(
-            pos2(rect.left() - 12.0, rect.top()),
-            pos2(rect.right() + 12.0, rect.bottom() + 8.0),
-        );
-        let action = self.sidebar_card.item_card(
-            ui,
-            &mut crate::library_tab::TabContext {
-                library: &self.library,
-                covers: &mut self.covers,
-                docs: &docs,
-                vault: vault.as_deref(),
-                import: None,
-                search: None,
-                meaning: None,
-                vault_index: Some(&self.vault_sync.index()),
-                topics: &[],
-                writing: &[],
-                hidden_columns: &[],
-                progress: &progress,
-            },
-            card,
-            id,
-            false,
-            12.0,
-        );
-        let action = self.sidebar_card.overlays(ctx, &self.library).or(action);
-        if let Some(action) = action {
-            self.library_tab_action(action, ctx);
-        }
-    }
-
-    /// The assistant docked at the right: beside a document, or beside the
-    /// library's pages, where it asks about the library.
+    /// The assistant docked at the right beside a document.
     pub(crate) fn assistant_pane(&mut self, ui: &mut egui::Ui, rect: Rect, active: Option<usize>) {
         let ctx = ui.ctx().clone();
         let (document, page, selection_words) = match active {
@@ -1068,7 +929,7 @@ impl ReaderApp {
                     .filter(|words| *words > 0);
                 (Some(tab.title.clone()), page, selection_words)
             }
-            None => (Some("the library".to_string()), None, None),
+            None => (None, None, None),
         };
         let (models, model) = match self.user_settings.get() {
             Some(settings) => {

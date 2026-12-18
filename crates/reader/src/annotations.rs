@@ -7,10 +7,10 @@
 
 use std::{collections::HashMap, path::Path};
 
-use glyphst_library::{
-    Bookmark, Highlight, HighlightColor, HighlightRect, LibraryStore, Note, SemanticTextRange,
-};
 use glyphst_pdf::vector::PageRect;
+use glyphst_store::{
+    Bookmark, Highlight, HighlightColor, HighlightRect, Note, ReaderStore, SemanticTextRange,
+};
 
 use crate::doc_text::DocText;
 
@@ -44,7 +44,7 @@ pub struct Annotations {
 }
 
 impl Annotations {
-    pub fn load(library: &LibraryStore, path: &Path) -> Self {
+    pub fn load(library: &ReaderStore, path: &Path) -> Self {
         let highlights = library.highlights_for(path).into_iter().map(Item::from);
         let notes = library.notes_for(path).into_iter().map(Item::from);
         let mut items: Vec<Item> = highlights.chain(notes).collect();
@@ -399,7 +399,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("glyphst-reader-annotations-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut library = LibraryStore::open_for_test(dir.join("library.redb")).unwrap();
+        let mut library = ReaderStore::open_for_test(dir.join("library.redb")).unwrap();
         let path = Path::new("/books/pride.epub");
         // Written in one layout: "truth universally" from glyph 8 to 24.
         let before = document(&["It is a truth ", "universally acknowledged"]);

@@ -53,7 +53,7 @@ pub enum MenuItem {
     Theme,
     Fit,
     Smooth,
-    Library,
+    Home,
     Exit,
 }
 
@@ -66,7 +66,7 @@ impl MenuItem {
                 Self::Theme,
                 Self::Fit,
                 Self::Smooth,
-                Self::Library,
+                Self::Home,
                 Self::Exit,
             ]
         } else {
@@ -80,7 +80,7 @@ impl MenuItem {
             Self::Theme => "Theme",
             Self::Fit => "Fit",
             Self::Smooth => "Smooth scrolling",
-            Self::Library => "Back to library",
+            Self::Home => "Back to home",
             Self::Exit => "Exit gamepad mode",
         }
     }
@@ -91,7 +91,7 @@ impl MenuItem {
             Self::Theme => "sun-moon",
             Self::Fit => "maximize-2",
             Self::Smooth => "arrow-down",
-            Self::Library => "house",
+            Self::Home => "house",
             Self::Exit => "log-out",
         }
     }
@@ -330,7 +330,7 @@ mod tests {
             reading: false,
             ..BOOK
         };
-        assert!(!MenuItem::rows(home.reading).contains(&MenuItem::Library));
+        assert!(!MenuItem::rows(home.reading).contains(&MenuItem::Home));
     }
 
     #[test]

@@ -633,14 +633,6 @@ pub fn describe_step(name: &str, arguments: &str) -> Step {
         "get_outline" => step("Reading", "Read", "the outline".into(), StepKind::Check),
         "get_selection" => step("Reading", "Read", "the selection".into(), StepKind::Check),
         "list_annotations" => step("Reading", "Read", "the annotations".into(), StepKind::Check),
-        "search_library" => step(
-            "Searching",
-            "Searched",
-            format!("the library for {}", quoted("query")),
-            StepKind::Search,
-        ),
-        "read_chunk" => step("Reading", "Read", "a passage".into(), StepKind::Read),
-        "open_at" => step("Opening", "Opened", "a passage".into(), StepKind::Navigate),
         "list_commands" => step("Listing", "Listed", "the commands".into(), StepKind::Check),
         "run_command" => step(
             "Running",
@@ -683,86 +675,6 @@ pub fn describe_step(name: &str, arguments: &str) -> Step {
             StepKind::Change,
         ),
         "add_bookmark" => step("Bookmarking", "Bookmarked", pages, StepKind::Change),
-        "set_reading_status" => step(
-            "Marking",
-            "Marked",
-            format!(
-                "the book as {}",
-                arguments["status"]
-                    .as_str()
-                    .unwrap_or("read")
-                    .replace('_', " ")
-            ),
-            StepKind::Change,
-        ),
-        "set_library_note" => step(
-            "Editing",
-            "Edited",
-            "the book's note".into(),
-            StepKind::Change,
-        ),
-        "get_library_item" => step("Reading", "Read", "the library item".into(), StepKind::Read),
-        "list_library" => step(
-            "Listing",
-            "Listed",
-            arguments["collection"]
-                .as_str()
-                .map_or("the library".to_string(), str::to_string),
-            StepKind::Search,
-        ),
-        "list_library_vocabulary" => step(
-            "Reading",
-            "Read",
-            "the library's tags and collections".into(),
-            StepKind::Check,
-        ),
-        "read_vault_note" => step("Reading", "Read", "the item's note".into(), StepKind::Read),
-        "update_library_item" => step(
-            "Editing",
-            "Edited",
-            "the item's details".into(),
-            StepKind::Change,
-        ),
-        "set_item_tags" => step("Tagging", "Tagged", "the item".into(), StepKind::Change),
-        "set_item_collections" => step("Filing", "Filed", "the item".into(), StepKind::Change),
-        "add_library_item" => step(
-            "Adding",
-            "Added",
-            "a document to the library".into(),
-            StepKind::Change,
-        ),
-        "enrich_library_items" => step("Queuing", "Queued", "the AI pass".into(), StepKind::Change),
-        "merge_library_items" => step(
-            "Merging",
-            "Merged",
-            "two library items".into(),
-            StepKind::Change,
-        ),
-        "set_related_items" => step(
-            "Linking",
-            "Linked",
-            "related items".into(),
-            StepKind::Change,
-        ),
-        "update_vault_note_block" => step(
-            "Writing",
-            "Wrote",
-            format!(
-                "the {} block",
-                arguments["block"].as_str().unwrap_or("agent")
-            ),
-            StepKind::Change,
-        ),
-        "lookup_metadata" => step(
-            "Looking up",
-            "Looked up",
-            arguments["identifier"]
-                .as_str()
-                .or(arguments["title"].as_str())
-                .unwrap_or("a work")
-                .to_string(),
-            StepKind::Search,
-        ),
         // External agents' steps are already titles; the Reader's own tools
         // among them ("read document") count as theirs.
         other if other.contains(' ') => {

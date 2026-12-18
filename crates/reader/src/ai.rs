@@ -45,13 +45,13 @@ use glyphst_ai::{
     tools::{ToolContext, ToolOrigin, ToolRegistry},
 };
 use glyphst_core::DocumentLayout;
-use glyphst_library::{
-    AiSession, AiSessionAgent, AiSessionAgentPart, AiSessionImage, AiSessionMention,
-    AiSessionMessage, AiSessionRole, AiSessionSummary, AiSessionToolResultPart,
-    AiSessionToolStatus, LibraryStore, current_timestamp,
-};
 use glyphst_settings::{
     AiApiStyle, AiProvider, AiThinkingLevel, ModelRef, ResolvedAiConfig, Settings,
+};
+use glyphst_store::{
+    AiSession, AiSessionAgent, AiSessionAgentPart, AiSessionImage, AiSessionMention,
+    AiSessionMessage, AiSessionRole, AiSessionSummary, AiSessionToolResultPart,
+    AiSessionToolStatus, ReaderStore, current_timestamp,
 };
 
 use crate::{
@@ -82,28 +82,6 @@ pub struct AskContext {
     pub current_page: usize,
     pub page_text: Option<String>,
     pub selection: Option<String>,
-    /// Asking about the whole library (of this many items), no document.
-    pub library: Option<usize>,
-}
-
-impl AskContext {
-    /// A question about the library, with no document open.
-    pub fn library(items: usize, others: Vec<DocumentFacts>) -> Self {
-        Self {
-            path: PathBuf::from("library"),
-            id: String::new(),
-            title: "the library".to_string(),
-            authors: None,
-            section: None,
-            others,
-            layout: DocumentLayout::Fixed,
-            page_count: 0,
-            current_page: 0,
-            page_text: None,
-            selection: None,
-            library: Some(items),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -233,11 +211,6 @@ struct Editing {
 pub struct Assistant {
     pub open: bool,
     session_id: u64,
-    /// The library item the conversation is about, when it started from
-    /// one (`[ask]`): it continues there.
-    item: Option<glyphst_library::DocumentId>,
-    /// Its title, for the header.
-    item_title: Option<String>,
     created: u64,
     messages: Vec<ChatMessage>,
     /// What the panel shows of each message, by index.
@@ -356,8 +329,6 @@ impl Default for Assistant {
         Self {
             open: false,
             session_id: 0,
-            item: None,
-            item_title: None,
             created: 0,
             messages: Vec::new(),
             views: Vec::new(),
@@ -462,7 +433,7 @@ impl Assistant {
             .unwrap_or_default()
     }
 
-    pub fn refresh_sessions(&mut self, library: &LibraryStore) {
+    pub fn refresh_sessions(&mut self, library: &ReaderStore) {
         let mut sessions = library.ai_sessions();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated));
         self.sessions = sessions;
@@ -508,12 +479,12 @@ impl Assistant {
                 selection.clone(),
             ));
         }
-        let scope = ask.library.is_none().then(|| DocumentContextScope {
+        let scope = Some(DocumentContextScope {
             path: ask.path.clone(),
             label: ask.title.clone(),
         });
         let state = ReaderState {
-            document: ask.library.is_none().then(|| DocumentFacts {
+            document: Some(DocumentFacts {
                 id: Some(ask.id.clone()),
                 title: ask.title.clone(),
                 format: match ask.layout {
@@ -524,11 +495,10 @@ impl Assistant {
                 authors: ask.authors.clone(),
                 page_count: ask.page_count,
             }),
-            current_page: ask.library.is_none().then_some(page),
+            current_page: Some(page),
             section: ask.section.clone(),
             selection_chars: ask.selection.as_ref().map(|text| text.chars().count()),
             other_documents: ask.others.clone(),
-            library_items: ask.library,
             ..ReaderState::default()
         };
         let mut message = ChatMessage::user(text.clone(), text, contexts, Vec::new())
@@ -788,7 +758,7 @@ impl Assistant {
     }
 
     /// Applies the running turn's progress; saves the session when it ends.
-    pub fn poll(&mut self, mut library: Option<&mut LibraryStore>) {
+    pub fn poll(&mut self, mut library: Option<&mut ReaderStore>) {
         if let Some(job) = &self.title_job
             && let Ok(title) = job.try_recv()
         {
@@ -989,8 +959,6 @@ impl Assistant {
         self.stop();
         self.run = None;
         self.session_id = 0;
-        self.item = None;
-        self.item_title = None;
         self.created = 0;
         self.messages.clear();
         self.views.clear();
@@ -1086,7 +1054,7 @@ impl Assistant {
     }
 
     /// Opens a saved chat to continue it.
-    pub fn load_session(&mut self, id: u64, library: &LibraryStore) {
+    pub fn load_session(&mut self, id: u64, library: &ReaderStore) {
         let Some(session) = self
             .sessions
             .iter()
@@ -1097,11 +1065,6 @@ impl Assistant {
         };
         self.new_session();
         self.session_id = session.id;
-        self.item = session.item;
-        self.item_title = session
-            .item
-            .and_then(|id| library.library_item(id))
-            .map(|item| item.title.clone());
         self.created = session.created;
         self.title = Some(session.title);
         self.summary = session.summary;
@@ -1114,31 +1077,8 @@ impl Assistant {
         }
     }
 
-    /// Continues the latest conversation about library item `item`, or
-    /// starts one about it.
-    pub fn ask_about(&mut self, item: glyphst_library::DocumentId, library: &LibraryStore) {
-        if self.item == Some(item) {
-            return;
-        }
-        self.refresh_sessions(library);
-        match library.latest_item_session(item).map(|session| session.id) {
-            Some(id) => self.load_session(id, library),
-            None => {
-                self.new_session();
-                self.item = Some(item);
-                self.item_title = library.library_item(item).map(|item| item.title.clone());
-            }
-        }
-    }
-
-    /// The item the conversation is about.
-    #[cfg(test)]
-    pub fn item(&self) -> Option<glyphst_library::DocumentId> {
-        self.item
-    }
-
     /// Saves the conversation as a library AI session.
-    pub fn save(&mut self, library: &mut LibraryStore) {
+    pub fn save(&mut self, library: &mut ReaderStore) {
         if self.messages.iter().all(ChatMessage::is_display_empty) {
             return;
         }
@@ -1169,7 +1109,6 @@ impl Assistant {
             .map(|(message, view)| session_message(message, view, library))
             .collect();
         let session = AiSession {
-            item: self.item,
             id: self.session_id,
             title,
             messages,
@@ -1353,7 +1292,7 @@ fn result_text(content: &[AgentToolResultPart]) -> String {
 fn session_message(
     message: &ChatMessage,
     view: &MessageView,
-    library: &mut LibraryStore,
+    library: &mut ReaderStore,
 ) -> AiSessionMessage {
     let content = message.display_text();
     let request = message.request_text();
@@ -1611,7 +1550,7 @@ fn image_size(image: &AgentImage) -> Option<(u32, u32)> {
 }
 
 /// A saved message as the chat shows and continues it.
-fn chat_message(message: AiSessionMessage, library: &LibraryStore) -> (ChatMessage, MessageView) {
+fn chat_message(message: AiSessionMessage, library: &ReaderStore) -> (ChatMessage, MessageView) {
     let role = match message.role {
         AiSessionRole::User => Role::User,
         AiSessionRole::Assistant => Role::Assistant,
@@ -1806,7 +1745,6 @@ mod tests {
             current_page: 0,
             page_text: None,
             selection: None,
-            library: None,
         };
         let mut quick = Assistant::default();
         quick.send(
@@ -1906,62 +1844,6 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         }
-    }
-
-    #[test]
-    fn asking_about_an_item_continues_its_conversation() {
-        let ctx = egui::Context::default();
-        let mut settings = Settings::default();
-        settings
-            .ai
-            .provider_config_mut(AiProvider::OpenAi)
-            .api_key
-            .clear();
-        let ask = || AskContext {
-            path: "doc.pdf".into(),
-            id: "doc_1".into(),
-            title: "doc.pdf".into(),
-            authors: None,
-            section: None,
-            others: Vec::new(),
-            layout: DocumentLayout::Fixed,
-            page_count: 1,
-            current_page: 0,
-            page_text: None,
-            selection: None,
-            library: None,
-        };
-        let mut library = LibraryStore::memory();
-        let (paper, other) = (
-            glyphst_library::DocumentId(5),
-            glyphst_library::DocumentId(6),
-        );
-        let mut assistant = Assistant::default();
-        assistant.ask_about(paper, &library);
-        assert_eq!(assistant.item(), Some(paper));
-        assistant.send(
-            Draft::plain("What does it claim?"),
-            ask(),
-            ToolRegistry::new(),
-            None,
-            &settings,
-            &ctx,
-        );
-        assistant.save(&mut library);
-
-        // Another item starts afresh; the first continues where it was.
-        assistant.ask_about(other, &library);
-        assert!(assistant.messages().is_empty());
-        assert_eq!(assistant.item(), Some(other));
-        assistant.ask_about(paper, &library);
-        assert_eq!(assistant.messages().len(), 1);
-        assert_eq!(
-            assistant.messages()[0].display_text(),
-            "What does it claim?"
-        );
-        // A plain new chat is about nothing.
-        assistant.new_session();
-        assert_eq!(assistant.item(), None);
     }
 
     #[test]
@@ -2095,7 +1977,7 @@ cat > /dev/null
             .unwrap();
         assert!(installed.success());
         let scratch = Scratch::open(&directory, "doc", "Doc").unwrap();
-        let mut library = LibraryStore::open_for_test(directory.join("library.redb")).unwrap();
+        let mut library = ReaderStore::open_for_test(directory.join("library.redb")).unwrap();
         let ctx = egui::Context::default();
         let mut assistant = Assistant {
             agent: Some("claude-code".into()),
@@ -2113,7 +1995,6 @@ cat > /dev/null
             current_page: 0,
             page_text: None,
             selection: None,
-            library: None,
         };
         let external = ExternalAccess {
             agent: AgentSpec::known(glyphst_agent_host::external::AgentKind::ClaudeCode, program),
@@ -2191,7 +2072,7 @@ cat > /dev/null
             }
             AttachedImage::Region(_) => panic!("a picture"),
         }
-        assert_eq!(attachment.thumbnail.size(), [160, 64]);
+        assert_eq!(attachment.thumbnail.resolution(), [160, 64]);
         assert!(
             assistant
                 .attach_picture(&ctx, None, b"not a picture".to_vec())
@@ -2249,7 +2130,6 @@ cat > /dev/null
             current_page: 0,
             page_text: None,
             selection: None,
-            library: None,
         };
         assistant.send(draft, ask(), ToolRegistry::new(), None, &settings, &ctx);
         let images = |message: &ChatMessage| {
@@ -2285,7 +2165,7 @@ cat > /dev/null
             glyphst_pdf::test_pdf::text_pdf(&["Here the story begins.", "And the story ends."]),
         )
         .unwrap();
-        let mut library = LibraryStore::open_for_test(directory.join("library.redb")).unwrap();
+        let mut library = ReaderStore::open_for_test(directory.join("library.redb")).unwrap();
         let mut settings = Settings::default();
         use_fake_ai(&mut settings, start_ai_server().unwrap());
 
@@ -2303,7 +2183,6 @@ cat > /dev/null
             current_page: 0,
             page_text: Some("Here the story begins.".into()),
             selection: None,
-            library: None,
         };
         let documents = crate::ai_tools::DocumentDirectory::default();
         documents.update(
@@ -2416,7 +2295,6 @@ cat > /dev/null
             current_page: 0,
             page_text: None,
             selection: None,
-            library: None,
         };
         reopened.send(
             Draft::plain("And then?"),
@@ -2466,7 +2344,6 @@ cat > /dev/null
             current_page: 0,
             page_text: None,
             selection: None,
-            library: None,
         };
         unconfigured.send(
             Draft::plain("Hello?"),

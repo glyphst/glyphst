@@ -1,6 +1,6 @@
-//! Back and forward through everywhere the user has been: tabs, library
-//! views and jumps inside documents, in the order they happened (as VS
-//! Code's Go Back and Vim's Ctrl+O across buffers).
+//! Back and forward through everywhere the user has been: tabs, pages
+//! and jumps inside documents, in the order they happened (as VS Code's
+//! Go Back and Vim's Ctrl+O across buffers).
 //!
 //! A jump inside a document keeps its place in the document's own history
 //! (`DocumentTab`'s back and forward); here it is a `Jump` marking that
@@ -9,17 +9,12 @@
 
 use std::path::PathBuf;
 
-use glyphst_library::DocumentId;
-
-use crate::library_tab::View;
-
 const MAX_ENTRIES: usize = 200;
 
-/// A tab that is not a document or the library.
+/// A tab that is not a document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageKind {
     Keymap,
-    Activity,
     NewTab,
 }
 
@@ -27,27 +22,15 @@ pub enum PageKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Location {
     Home,
-    Document {
-        tab: u64,
-        path: PathBuf,
-    },
-    /// The library tab, on a view (its filter and item as they were).
-    Library {
-        view: View,
-        filter: String,
-        selected: Option<DocumentId>,
-    },
+    Document { tab: u64, path: PathBuf },
     Page(PageKind),
 }
 
 impl Location {
-    /// Whether two locations are one place: the same document tab, library
-    /// view or page. Typing in the library's filter or picking another
-    /// item does not move the user anywhere.
+    /// Whether two locations are one place: the same document tab or page.
     fn same_place(&self, other: &Location) -> bool {
         match (self, other) {
             (Location::Document { tab: a, .. }, Location::Document { tab: b, .. }) => a == b,
-            (Location::Library { view: a, .. }, Location::Library { view: b, .. }) => a == b,
             (a, b) => a == b,
         }
     }
@@ -155,17 +138,7 @@ impl NavHistory {
 
 #[cfg(test)]
 mod tests {
-    use glyphst_library::LibraryTagId;
-
     use super::*;
-
-    fn library(view: View, selected: Option<u64>) -> Location {
-        Location::Library {
-            view,
-            filter: String::new(),
-            selected: selected.map(DocumentId),
-        }
-    }
 
     fn document(tab: u64) -> Location {
         Location::Document {
@@ -175,36 +148,32 @@ mod tests {
     }
 
     #[test]
-    fn back_from_a_tag_returns_to_all_items_with_the_item_chosen() {
+    fn back_and_forward_move_between_pages() {
         let mut nav = NavHistory::default();
-        nav.observe(library(View::All, None));
-        // Choosing an item is not a place of its own.
-        nav.observe(library(View::All, Some(4)));
+        nav.observe(Location::Page(PageKind::NewTab));
+        nav.observe(Location::Page(PageKind::NewTab));
         assert!(!nav.can_go_back());
-        nav.observe(library(View::Tag(LibraryTagId(1)), None));
-        let now = library(View::Tag(LibraryTagId(1)), None);
+        let now = Location::Page(PageKind::Keymap);
+        nav.observe(now.clone());
         assert_eq!(
             nav.back(now.clone()),
-            Some(Entry::At(library(View::All, Some(4))))
+            Some(Entry::At(Location::Page(PageKind::NewTab)))
         );
-        nav.arrived(library(View::All, Some(4)));
+        nav.arrived(Location::Page(PageKind::NewTab));
         assert_eq!(
-            nav.forward(library(View::All, Some(4))),
+            nav.forward(Location::Page(PageKind::NewTab)),
             Some(Entry::At(now))
         );
     }
 
     #[test]
-    fn back_from_the_library_returns_to_the_document_and_its_jumps() {
+    fn back_from_home_returns_to_the_document_and_its_jumps() {
         let mut nav = NavHistory::default();
         nav.observe(document(1));
         nav.jumped(1, "/d1.pdf".into());
         nav.observe(document(1));
-        nav.observe(library(View::All, None));
-        assert_eq!(
-            nav.back(library(View::All, None)),
-            Some(Entry::At(document(1)))
-        );
+        nav.observe(Location::Home);
+        assert_eq!(nav.back(Location::Home), Some(Entry::At(document(1))));
         nav.arrived(document(1));
         assert_eq!(
             nav.back(document(1)),
@@ -214,12 +183,9 @@ mod tests {
             })
         );
         assert!(!nav.can_go_back());
-        // Forward retraces the jump, then the library.
+        // Forward retraces the jump, then home.
         assert!(matches!(nav.forward(document(1)), Some(Entry::Jump { .. })));
-        assert_eq!(
-            nav.forward(document(1)),
-            Some(Entry::At(library(View::All, None)))
-        );
+        assert_eq!(nav.forward(document(1)), Some(Entry::At(Location::Home)));
     }
 
     #[test]

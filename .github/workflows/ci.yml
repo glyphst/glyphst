@@ -129,9 +129,8 @@ jobs:
       - name: Build workspace and test headless crates
         run: >-
           cargo nextest run --workspace --all-targets --all-features --locked
-          -E 'package(glyphst-core) | package(glyphst-library) | package(glyphst-pdf)
-          | package(glyphst-settings) | package(glyphst-ai) | package(glyphst-search)
-          | package(glyphst-embed)'
+          -E 'package(glyphst-core) | package(glyphst-store) | package(glyphst-pdf)
+          | package(glyphst-settings) | package(glyphst-ai)'
 
   audit:
     runs-on: ubuntu-latest

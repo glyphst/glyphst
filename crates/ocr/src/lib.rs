@@ -29,10 +29,9 @@ use glyphst_models::{
 };
 use image::RgbImage;
 use oar_ocr::core::config::onnx::{OrtExecutionProvider, OrtSessionConfig};
-use oar_ocr::domain::tasks::TextDetectionConfig;
 use oar_ocr::indra::{IndraOcr, IndraOcrBuilder};
 use oar_ocr::oarocr::{EdgeProcessor as _, TextCroppingProcessor};
-use oar_ocr::predictors::{TextDetectionPredictor, TextRecognitionPredictor};
+use oar_ocr::predictors::{TextDetectionConfig, TextDetectionPredictor, TextRecognitionPredictor};
 use oar_ocr::processors::BoundingBox;
 
 /// The environment variable naming another ONNX Runtime library (a
@@ -311,8 +310,7 @@ impl PpOcr {
         for (bounding, crop) in boxes.iter().zip(crops) {
             let Some(crop) = crop else { continue };
             // A crop at a time: batching pads every crop to the widest.
-            let crop = Arc::try_unwrap(crop).unwrap_or_else(|shared| (*shared).clone());
-            let recognized = self.recognizer.predict(vec![crop])?;
+            let recognized = self.recognizer.predict(std::slice::from_ref(&*crop))?;
             let (Some(text), Some(confidence)) = (
                 recognized.texts.into_iter().next(),
                 recognized.scores.into_iter().next(),
@@ -368,7 +366,7 @@ impl PpOcr {
 /// A page through Indra: its lines and blocks, mapped back from the upright
 /// page it read to the image given.
 fn indra_page(ocr: &IndraOcr, image: RgbImage) -> Result<Recognized> {
-    let mut pages = ocr.predict(vec![image])?;
+    let mut pages = ocr.predict(&[image])?;
     if pages.is_empty() {
         return Ok(Recognized::default());
     }
@@ -487,7 +485,7 @@ fn detect_with(
     detector: &TextDetectionPredictor,
     image: &Arc<RgbImage>,
 ) -> Result<Vec<BoundingBox>> {
-    let mut result = detector.predict(vec![(**image).clone()])?;
+    let mut result = detector.predict(std::slice::from_ref(image.as_ref()))?;
     if result.detections.is_empty() {
         return Ok(Vec::new());
     }

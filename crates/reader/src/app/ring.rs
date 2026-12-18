@@ -76,10 +76,7 @@ pub(crate) fn fits_reading_ring(command: Command) -> bool {
     ) && !matches!(
         command,
         Command::Find | Command::FindNext | Command::FindPrevious | Command::RegionSelect
-    ) || matches!(
-        command,
-        Command::Home | Command::Library | Command::ToggleSidebar
-    )
+    ) || matches!(command, Command::Home | Command::ToggleSidebar)
 }
 
 impl ReaderApp {
@@ -218,7 +215,7 @@ impl ReaderApp {
             Command::Bookmark if bookmarked => "Remove bookmark",
             Command::Bookmark => "Bookmark page",
             Command::Outline => "Contents",
-            Command::Home if self.prefs.gamepad_mode => "Library home",
+            Command::Home if self.prefs.gamepad_mode => "Home",
             Command::Back => "Go back",
             Command::Forward => "Go forward",
             Command::FitWidth => "Fit width",

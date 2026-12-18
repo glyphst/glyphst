@@ -235,6 +235,6 @@ mod tests {
         };
         let bytes = png(&image).unwrap();
         assert_eq!(&bytes[1..4], b"PNG");
-        assert_eq!(color_image(&image).size, [2, 1]);
+        assert_eq!(color_image(&image).resolution(), [2, 1]);
     }
 }

@@ -585,6 +585,7 @@ fn layout_job(text: &str, chips: &[Chip], font: &FontId, wrap: f32, tokens: &Tok
 fn section(range: Range<usize>, format: &TextFormat) -> egui::text::LayoutSection {
     egui::text::LayoutSection {
         leading_space: 0.0,
+        wrap_indent: 0.0,
         byte_range: egui::text::ByteIndex(range.start)..egui::text::ByteIndex(range.end),
         format: format.clone(),
     }

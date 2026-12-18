@@ -46,9 +46,7 @@ impl Slash {
             Self::Compact => {
                 "Summarize the chat so far before the next message, to make room in the model's context."
             }
-            Self::Undo => {
-                "Undo every change agents made: highlights, notes, bookmarks, library edits and files."
-            }
+            Self::Undo => "Undo every change agents made: highlights, notes, bookmarks and files.",
             Self::Model => "Choose the model or the coding agent that answers.",
         }
     }
@@ -128,7 +126,7 @@ impl MenuEntry {
 }
 
 /// The modes offered when nothing is typed after `@`.
-const MODES: [(&str, &str, &str, &str); 5] = [
+const MODES: [(&str, &str, &str, &str); 4] = [
     ("page ", "Pages…", "file-text", "@page 12, @pages 3-5"),
     ("section ", "Section…", "list", "From the outline"),
     (
@@ -138,7 +136,6 @@ const MODES: [(&str, &str, &str, &str); 5] = [
         "Highlights and notes",
     ),
     ("doc ", "Open document…", "book-open", "Another tab"),
-    ("book ", "Library book…", "library", "Its details"),
 ];
 
 /// The menu's state.
@@ -197,7 +194,6 @@ impl Menu {
                             "section" => !sources.outline.is_empty(),
                             "note" => !sources.annotations.is_empty(),
                             "doc" => sources.documents.len() > 1,
-                            "book" => !sources.books.is_empty(),
                             _ => !sources.documents.is_empty(),
                         }
                     })

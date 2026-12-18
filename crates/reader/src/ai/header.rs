@@ -3,7 +3,7 @@
 //! more; and the history of saved chats, grouped by day and searchable.
 
 use egui::{Align2, Rect, Sense, vec2};
-use glyphst_library::current_timestamp;
+use glyphst_store::current_timestamp;
 use glyphst_ui::{
     menu as ui_menu, motif,
     pane::{Action, Header},
@@ -43,11 +43,7 @@ impl Assistant {
                 None => self.messages[0].display_text(),
             }
         };
-        // A conversation about an item says which (05).
-        let title = match &self.item_title {
-            Some(item) if !self.show_sessions => format!("■ {item}"),
-            _ => title.to_lowercase(),
-        };
+        let title = title.to_lowercase();
         let name = if agent.is_some() {
             "agent"
         } else {

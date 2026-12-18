@@ -7,11 +7,8 @@
 //! to the file's `.missing` neighbour as a JSON line, so the file can be
 //! completed.
 //! The AI server speaks OpenAI's streaming chat completions: it first asks
-//! for a `search_document` call, then answers in Markdown. Asked for a
-//! concept page, it searches the library and writes one that cites the
-//! first passage found, plus a made-up passage and a note that does not
-//! exist (which the page writer must drop). It lists [`FAKE_MODELS`] as
-//! its models.
+//! for a `search_document` call, then answers in Markdown. It lists
+//! [`FAKE_MODELS`] as its models.
 
 use std::{collections::HashMap, io::Write as _, path::PathBuf, thread};
 
@@ -142,40 +139,9 @@ pub const FAKE_SEARCH: &str = "the";
 pub const FAKE_TITLE: &str = "Where the story ends";
 /// The fake model's summary of any conversation.
 pub const FAKE_SUMMARY: &str = "We discussed where the story ends.";
-/// The fake library model's answer to any item.
-pub const FAKE_ENRICHMENT: &str = r#"{"tldr":"A fake summary of the item.","key_points":["first point","second point","third point"],"tags":["fake topic"],"collection":{"new":"Fake / Collection"},"collection_confidence":0.9,"kind":"paper","language":"en","metadata":null,"confidence":0.8}"#;
 /// The fake assistant's answer.
 pub const FAKE_ANSWER: &str = "## In short\n\nThe document **mentions** this in two places:\n\n\
 1. on the first page\n2. near the end\n\nSee `search_document` above.";
-
-/// The library search the fake model runs for a concept page.
-pub const FAKE_PAGE_SEARCH: &str = "attention";
-
-/// The fake model's page: the first passage the search found, cited twice,
-/// a made-up passage, the first source's note and a note that does not
-/// exist.
-fn fake_page(conversation: &str, last: &str) -> String {
-    let found = last
-        .find("glyphst://open?id=")
-        .map(|start| {
-            let rest = &last[start..];
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || "/:?=&_".contains(c)))
-                .unwrap_or(rest.len());
-            rest[..end].to_string()
-        })
-        .unwrap_or_default();
-    let source = conversation
-        .split("[[")
-        .nth(1)
-        .and_then(|rest| rest.split("]]").next())
-        .unwrap_or("nobody");
-    format!(
-        "Attention lets a model weigh every token [p 1]({found}), as [[{source}]] shows; \
-         it was also invented on the moon [p 9](glyphst://open?id=1&page=9&chunk=999999).\n\n\
-         ## In practice\n\nSee [[no-such-note]] and again [the passage]({found})."
-    )
-}
 
 /// Starts the fake AI server; returns its port.
 pub fn start_ai_server() -> Result<u16> {
@@ -215,19 +181,11 @@ pub fn start_ai_server() -> Result<u16> {
                     .and_then(|messages| messages.last())
                     .map(|message| message["content"].to_string())
                     .unwrap_or_default();
-                let all = query["messages"].to_string();
-                let page = all
-                    .contains("<concept_page>")
-                    .then(|| fake_page(&all, &last));
                 // Titles and summaries are answered at once.
-                let reply = if page.is_some() && answered {
-                    page.as_deref()
-                } else if last.contains("Generate a concise") {
+                let reply = if last.contains("Generate a concise") {
                     Some(FAKE_TITLE)
                 } else if last.contains("Summarize this conversation") {
                     Some(FAKE_SUMMARY)
-                } else if last.contains("<existing_tags>") {
-                    Some(FAKE_ENRICHMENT)
                 } else {
                     None
                 };
@@ -244,20 +202,13 @@ pub fn start_ai_server() -> Result<u16> {
                     events.push(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}));
                     events
                 } else {
-                    let (tool, arguments) = if page.is_some() {
-                        ("search_library", json!({"query": FAKE_PAGE_SEARCH}))
-                    } else {
-                        (
-                            "search_document",
-                            json!({"query": FAKE_SEARCH, "max_results": 3}),
-                        )
-                    };
+                    let arguments = json!({"query": FAKE_SEARCH, "max_results": 3});
                     vec![
                         json!({"choices": [{"delta": {"tool_calls": [{
                             "index": 0,
                             "id": "call_1",
                             "function": {
-                                "name": tool,
+                                "name": "search_document",
                                 "arguments": arguments.to_string()
                             }
                         }]}}]}),
@@ -297,7 +248,6 @@ pub fn use_fake_ai(settings: &mut Settings, port: u16) {
     );
     settings.ai.provider_order.insert(0, provider);
     settings.ai.main_model = Some(ModelRef::new(provider, FAKE_MODEL));
-    settings.ai.library_model = Some(ModelRef::new(provider, FAKE_MODEL));
 }
 
 const FAKE_MODEL: &str = "fake-model";

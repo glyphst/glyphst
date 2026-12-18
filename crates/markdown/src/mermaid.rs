@@ -90,7 +90,8 @@ pub(crate) fn show(ui: &mut Ui, style: &MarkdownStyle, source: &str) -> bool {
                     let state = match render(&source, &theme, pixels_per_point) {
                         Ok(image) => {
                             let size =
-                                vec2(image.size[0] as f32, image.size[1] as f32) / pixels_per_point;
+                                vec2(image.resolution()[0] as f32, image.resolution()[1] as f32)
+                                    / pixels_per_point;
                             let texture = ctx.load_texture(
                                 format!("mermaid-{key:x}"),
                                 image,

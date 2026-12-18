@@ -67,147 +67,6 @@ pub enum Colours {
     Custom,
 }
 
-/// Whether opening a document adds it to the library.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AddOnOpen {
-    Off,
-    /// Added where it is: its history and highlights stay with its path.
-    #[default]
-    InPlace,
-}
-
-/// How dropped and imported files come in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ImportMode {
-    /// Copied into the library folder.
-    #[default]
-    Copy,
-    /// Left where they are.
-    Link,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LibraryPrefs {
-    pub add_on_open: AddOnOpen,
-    pub import_mode: ImportMode,
-    /// Look metadata up in arXiv, Crossref, OpenAlex and Open Library.
-    pub look_up_online: bool,
-    /// Sent to Crossref (its polite pool) when set; nothing else is.
-    pub contact_email: String,
-    /// The library model summarises, tags and files each item added.
-    pub enrich_new: bool,
-    /// The AI may make up to two new tags an item; otherwise it only uses
-    /// tags the library has.
-    pub ai_create_tags: bool,
-    /// The AI may propose new collections (never makes them itself).
-    pub suggest_collections: bool,
-    /// The AI files an item into an existing collection it is sure of;
-    /// otherwise it only proposes it. No item has to be in one.
-    pub auto_file_collections: bool,
-    /// The vault's folder when it is not the library folder's `notes/`
-    /// (an existing Obsidian vault, say).
-    pub vault: Option<String>,
-    /// The library tab asked where the library should live (frame 04k).
-    pub folder_asked: bool,
-    /// Reading the library's text for search waits until resumed.
-    pub index_paused: bool,
-    /// The user's own `llama-server` for search by meaning; empty: the
-    /// one downloaded with the model.
-    pub llama_server: String,
-    /// The search results stop offering search by meaning (Settings still
-    /// does).
-    pub meaning_offer_hidden: bool,
-    /// The reranker rereads each search's best passages (once downloaded).
-    pub rerank: bool,
-    /// The embedder and reranker (`glyphst-models` catalog ids) search
-    /// uses; others are downloaded from Settings · Resources.
-    pub meaning_model: String,
-    pub rerank_model: String,
-    /// Searches and the passages opened from them are kept on this
-    /// computer, to measure search by.
-    pub learn_from_opened: bool,
-    /// How the library syncs with this person's other computers.
-    pub sync: SyncMode,
-    /// The WebDAV server or S3 bucket it syncs through (the secret is in
-    /// the keychain).
-    pub sync_remote: SyncRemotePrefs,
-    /// The library table's columns the user turned off.
-    pub hidden_columns: Vec<crate::library_tab::columns::Column>,
-}
-
-/// Where the library syncs when it is not through a sync tool.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SyncRemotePrefs {
-    pub s3_endpoint: String,
-    /// `auto` for Cloudflare R2; the bucket's region elsewhere.
-    pub s3_region: String,
-    pub s3_bucket: String,
-    /// A folder in the bucket, or empty.
-    pub s3_prefix: String,
-    pub s3_key_id: String,
-    /// The library's folder on the server.
-    pub webdav_url: String,
-    pub webdav_user: String,
-}
-
-/// Where the library's changes go to reach other computers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SyncMode {
-    #[default]
-    Off,
-    /// Through the library folder, which a sync tool (Syncthing, iCloud,
-    /// Dropbox) carries.
-    Folder,
-    /// Mirrored to a WebDAV server (Nextcloud, a NAS).
-    WebDav,
-    /// Mirrored to an S3 bucket (Cloudflare R2, Backblaze B2).
-    S3,
-}
-
-impl LibraryPrefs {
-    /// The vault in use: the folder set here, else `notes/` in the library
-    /// folder once the user chose one; none until then.
-    pub fn vault_root(
-        &self,
-        files_root: Option<&std::path::Path>,
-        chosen: bool,
-    ) -> Option<std::path::PathBuf> {
-        match &self.vault {
-            Some(vault) if !vault.trim().is_empty() => Some(std::path::PathBuf::from(vault.trim())),
-            _ => files_root.filter(|_| chosen).map(|root| root.join("notes")),
-        }
-    }
-}
-
-impl Default for LibraryPrefs {
-    fn default() -> Self {
-        Self {
-            add_on_open: AddOnOpen::default(),
-            import_mode: ImportMode::default(),
-            look_up_online: true,
-            contact_email: String::new(),
-            enrich_new: true,
-            index_paused: false,
-            llama_server: String::new(),
-            meaning_offer_hidden: false,
-            rerank: false,
-            meaning_model: "embeddinggemma-2".to_owned(),
-            rerank_model: "bge-reranker-v2-m3".to_owned(),
-            learn_from_opened: true,
-            ai_create_tags: true,
-            suggest_collections: true,
-            auto_file_collections: false,
-            vault: None,
-            folder_asked: false,
-            sync: SyncMode::Off,
-            sync_remote: SyncRemotePrefs::default(),
-            hidden_columns: Vec::new(),
-        }
-    }
-}
-
 /// The colour a wallpaper's scheme is built on, found once per image.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperSeed {
@@ -291,9 +150,6 @@ pub struct Prefs {
     /// Page counts of documents opened before, by path, for home's
     /// progress.
     pub page_counts: BTreeMap<String, usize>,
-    /// How documents come into the library and what the AI does with them
-    /// (Settings › Library).
-    pub library: LibraryPrefs,
     /// While translated pages show, the original shows under the pointer.
     pub original_on_hover: bool,
     /// Opening a PDF starts translating it.
@@ -326,6 +182,8 @@ pub struct Prefs {
     pub offered_cjk_fonts: std::collections::BTreeSet<String>,
     /// Gamepad mode's text size, as zoom over the design's.
     pub couch_text: f32,
+    /// Minimum device-pixel width for stroked paths (`0.0` disables the floor).
+    pub min_stroke_width_px: f32,
     pub last_session: LastSession,
 }
 
@@ -368,7 +226,6 @@ impl Default for Prefs {
             assistant_width: crate::shell::ASSISTANT_WIDTH,
             target_language: None,
             page_counts: BTreeMap::new(),
-            library: LibraryPrefs::default(),
             original_on_hover: true,
             translate_as_read: false,
             shortcuts: Overrides::new(),
@@ -383,6 +240,7 @@ impl Default for Prefs {
             ask_gamepad_mode: true,
             offered_cjk_fonts: Default::default(),
             couch_text: 1.0,
+            min_stroke_width_px: 0.0,
             last_session: LastSession::default(),
         }
     }
@@ -407,13 +265,7 @@ pub struct LastSession {
 /// A tab that is not a document, as it was left.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SessionPage {
-    Library {
-        view: crate::library_tab::View,
-        filter: String,
-        selected: Option<glyphst_library::DocumentId>,
-    },
     Keymap,
-    Activity,
     NewTab,
 }
 
@@ -628,14 +480,7 @@ mod tests {
                     }),
                     floating: Vec::new(),
                 }),
-                pages: vec![
-                    SessionPage::Library {
-                        view: crate::library_tab::View::Tag(glyphst_library::LibraryTagId(7)),
-                        filter: "year:>2020".into(),
-                        selected: Some(glyphst_library::DocumentId(3)),
-                    },
-                    SessionPage::Keymap,
-                ],
+                pages: vec![SessionPage::NewTab, SessionPage::Keymap],
                 page_focused: Some(0),
             },
             ..Prefs::default()

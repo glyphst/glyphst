@@ -18,7 +18,7 @@ const COMPACT_AT: f64 = 0.8;
 /// Characters of each message a title is written from.
 const TITLE_SOURCE_CHARS: usize = 2_000;
 
-const SUMMARY_PROMPT: &str = "Summarize this conversation so far so that you can continue it from the summary alone. Keep: every question and request of mine (quoted), the documents and page numbers involved, what you found and concluded, what you changed in the reader (annotations, bookmarks, the library), and anything left to do. Be complete but concise; write the summary only.";
+const SUMMARY_PROMPT: &str = "Summarize this conversation so far so that you can continue it from the summary alone. Keep: every question and request of mine (quoted), the documents and page numbers involved, what you found and concluded, what you changed in the reader (annotations, bookmarks), and anything left to do. Be complete but concise; write the summary only.";
 
 /// Whether a turn that read `input_tokens` should be compacted before the
 /// next one.

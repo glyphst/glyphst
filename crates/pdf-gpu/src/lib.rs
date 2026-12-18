@@ -4,6 +4,8 @@
 //! page-space buffers once; [`renderer::Renderer`] draws them at any zoom by
 //! updating a camera uniform, so every frame is rendered from vectors.
 
+pub mod atlas;
+mod cells;
 pub mod prepare;
 pub mod renderer;
 mod target;
