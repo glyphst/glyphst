@@ -59,10 +59,11 @@ from its edges (HEPR's analytic fills: banded when long, or backed by a
 multi-level 2D cell index with right-of-column closures when denser than 32
 edges per band), strokes use exact closed-form box-filtered pixel-area coverage
 with independent start/end caps (retaining MuPDF's `< 0.1 px → 1.0 px` hairline
-rule), and small upright glyphs on coarse levels (`max_scale <= 4.0`, never
-magnified past 1:1) sample a per-page mipmapped `R8Unorm` raster atlas padded
-on 8-texel boundaries (levels `0..=3`), while rotated, giant, and zoomed-in
-glyphs render as analytic coverage fills. Sparse multi-contour fills are split
+rule), and small upright glyphs on coarse levels (`max_scale <= 4.0`, at least
+2× supersampled) sample a per-page mipmapped `R8Unorm` raster atlas padded on
+8-texel tile boundaries (levels `0..=3`) using a 5-tap anisotropic
+`textureSampleGrad` filter (`-1.25` mip bias), while rotated, giant, and
+zoomed-in glyphs render as analytic coverage fills. Sparse multi-contour fills are split
 into AA-disjoint groups when that shrinks total bounding-box area below 60%;
 only paths that remain unsplit and sparse (or exceed the 64 MiB per-level
 storage cap) fall back to `lyon` tessellation. Non-rectangular clips are
@@ -438,7 +439,12 @@ versions and Git revisions (merman for Mermaid). `mupdf` and `mupdf-sys`
 are patched to an upstream [mupdf-rs](https://github.com/messense/mupdf-rs)
 `main` revision: its MSVC ARM64 and static-CRT builds (#277), which the
 Windows releases need, are not in a release yet; the patch goes once one has
-them.
+them. [Cargo.toml](Cargo.toml) also sets
+`[profile.dev.package.mupdf-sys] opt-level = 2` so `dev` and `test` builds
+compile bundled MuPDF with `build=release` (`-O2 -DNDEBUG`), avoiding an
+upstream `assert(z != 0)` abort in `stext-device.c` when `/ActualText` is a
+strict prefix of a span's `ToUnicode` expansion (emitted by Typst 0.15.1 CJK
+PDFs) and keeping interactive `cargo run` fast.
 Cargo and Nix use [rust-toolchain.toml](rust-toolchain.toml) (Rust 1.100.1).
 egui, eframe and egui_extras move together (0.38.1; and resvg 0.50 in `markdown`
 stays matched to egui_extras), and `pdf-gpu` uses egui's wgpu 30. The craft-ui

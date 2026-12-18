@@ -500,4 +500,13 @@ mod tests {
                 .any(|link| link.target == LinkTarget::Uri("https://example.org/".into()))
         );
     }
+
+    #[test]
+    fn actualtext_strict_prefix_of_span_does_not_abort() {
+        let single = text("/Span << /ActualText (a) >> BDC BT /F1 12 Tf 10 40 Td (ab) Tj ET EMC");
+        assert_eq!(single.plain_text(), "a");
+
+        let multi = text("/Span << /ActualText (ab) >> BDC BT /F1 12 Tf 10 40 Td (abcd) Tj ET EMC");
+        assert_eq!(multi.plain_text(), "ab");
+    }
 }

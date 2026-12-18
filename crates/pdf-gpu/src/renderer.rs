@@ -10,7 +10,7 @@ use wgpu::util::DeviceExt as _;
 
 use crate::{
     OffscreenTarget,
-    atlas::GlyphEntry,
+    atlas::{GlyphEntry, MAX_MIP_LEVEL},
     prepare::{
         Batch, BatchKind, CoveragePath, FillVertex, NO_CLIP, PreparedImage, PreparedPage,
         StrokeSegment,
@@ -253,6 +253,8 @@ pub struct Renderer {
     coverage_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     mip_sampler: wgpu::Sampler,
+    /// Anisotropic trilinear sampler dedicated to the per-page glyph atlas.
+    glyph_sampler: wgpu::Sampler,
     /// Images without /Interpolate: square pixels when enlarged, mipmaps
     /// when reduced.
     pixel_sampler: wgpu::Sampler,
@@ -522,6 +524,17 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let glyph_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pdf_gpu_glyph_atlas"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            lod_max_clamp: MAX_MIP_LEVEL as f32,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
         let pixel_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("pdf_gpu_image_pixels"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -715,7 +728,7 @@ impl Renderer {
             &[0; 6],
             &dummy_glyph_entries,
             &dummy_atlas_view,
-            &mip_sampler,
+            &glyph_sampler,
         )
         .1;
         Self {
@@ -725,6 +738,7 @@ impl Renderer {
             coverage_layout,
             sampler,
             mip_sampler,
+            glyph_sampler,
             pixel_sampler,
             fill,
             vectors,
@@ -904,7 +918,7 @@ impl Renderer {
                                 &sizes[3..],
                                 bound_glyph_entries,
                                 bound_atlas_view,
-                                &self.mip_sampler,
+                                &self.glyph_sampler,
                             )
                         },
                     ),

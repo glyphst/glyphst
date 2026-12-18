@@ -5,10 +5,11 @@
 //! box-filtered analytic edge coverage into a padded tile aligned to 8 texels,
 //! shelf-packed into a power-of-two atlas (at most [`ATLAS_MAX_SIZE`] per side),
 //! and box-filtered down through [`MAX_MIP_LEVEL`] mip levels. Because every
-//! tile's origin and inner rectangle start and end on 8-texel boundaries with
-//! an 8-texel transparent ring on all four sides, mip levels `0..=3` have at
-//! least one full zero texel separating adjacent glyphs with no cross-tile
-//! bleed.
+//! tile's origin and outer dimensions are multiples of 8 texels, with its
+//! inner glyph rectangle inset by 8 texels from `(x, y)` and at least 8
+//! trailing transparent texels on the right and bottom, mip levels `0..=3`
+//! have at least one full zero texel separating adjacent glyphs with no
+//! cross-tile bleed.
 
 use bytemuck::{Pod, Zeroable};
 use glyphst_pdf::vector::GlyphOutline;
@@ -21,7 +22,7 @@ pub const ATLAS_MAX_SIZE: u32 = 4096;
 pub const MAX_MIP_LEVEL: u32 = 3;
 /// Alignment and transparent border width in mip-0 texels (`1 << MAX_MIP_LEVEL`).
 const PADDING_PX: u32 = 1 << MAX_MIP_LEVEL;
-const TARGET_MAX_DIM_PX: u32 = 64;
+const TARGET_MAX_DIM_PX: u32 = 96;
 const QUALITY_SCALES: [f32; 6] = [1.0, 0.85, 0.7, 0.55, 0.4, 0.3];
 const MIN_DIM_PX: u32 = PADDING_PX;
 const MAX_DIM_PX: u32 = 256;
@@ -34,11 +35,12 @@ pub struct GlyphEntry {
     pub uv_min: [f32; 2],
     /// Normalized UV extent of the glyph's inner rectangle.
     pub uv_size: [f32; 2],
-    /// Half a mip-[`MAX_MIP_LEVEL`] texel (`4.0 / atlas_size`), the exact
-    /// center of the transparent border ring on every side.
-    pub pad_uv: [f32; 2],
-    /// Inner glyph raster size in mip-0 texels (for mip LOD and cutoff checks).
-    pub inner_size: [f32; 2],
+    /// Lower UV clamp bound at the center of the leading mip-[`MAX_MIP_LEVEL`]
+    /// transparent border block (`(pos + 4.0) / atlas_size`).
+    pub uv_clamp_min: [f32; 2],
+    /// Upper UV clamp bound at the center of the trailing mip-[`MAX_MIP_LEVEL`]
+    /// transparent border block (`(pos + tile - 4.0) / atlas_size`).
+    pub uv_clamp_max: [f32; 2],
 }
 
 /// CPU-prepared `R8Unorm` glyph atlas and its mip chain.
@@ -124,10 +126,7 @@ pub fn build_glyph_atlas(
     let mut tail = Vec::new();
     let inv_w = 1.0 / width as f32;
     let inv_h = 1.0 / height as f32;
-    let pad_uv = [
-        (PADDING_PX as f32 * 0.5) * inv_w,
-        (PADDING_PX as f32 * 0.5) * inv_h,
-    ];
+    let half_pad = PADDING_PX as f32 * 0.5;
 
     for placement in placements {
         rasterize_glyph(
@@ -150,8 +149,14 @@ pub fn build_glyph_atlas(
                 placement.inner_w as f32 * inv_w,
                 placement.inner_h as f32 * inv_h,
             ],
-            pad_uv,
-            inner_size: [placement.inner_w as f32, placement.inner_h as f32],
+            uv_clamp_min: [
+                (placement.x as f32 + half_pad) * inv_w,
+                (placement.y as f32 + half_pad) * inv_h,
+            ],
+            uv_clamp_max: [
+                ((placement.x + placement.tile_w) as f32 - half_pad) * inv_w,
+                ((placement.y + placement.tile_h) as f32 - half_pad) * inv_h,
+            ],
         });
     }
 
@@ -192,20 +197,18 @@ fn build_placements(glyphs: &[GlyphOutline], target_max_dim: u32) -> Vec<Placeme
             continue;
         }
         let scale = target_max_dim as f32 / width.max(height);
-        let align = |v: f32| {
-            (v.ceil() as u32)
-                .next_multiple_of(PADDING_PX)
-                .clamp(MIN_DIM_PX, MAX_DIM_PX)
-        };
-        let inner_w = align(width * scale);
-        let inner_h = align(height * scale);
+        let size_px = |v: f32| (v.ceil() as u32).clamp(MIN_DIM_PX, MAX_DIM_PX);
+        let inner_w = size_px(width * scale);
+        let inner_h = size_px(height * scale);
+        let tile_w = (inner_w + PADDING_PX * 2).next_multiple_of(PADDING_PX);
+        let tile_h = (inner_h + PADDING_PX * 2).next_multiple_of(PADDING_PX);
         placements.push(Placement {
             glyph,
             bounds: outline.bounds,
             inner_w,
             inner_h,
-            tile_w: inner_w + PADDING_PX * 2,
-            tile_h: inner_h + PADDING_PX * 2,
+            tile_w,
+            tile_h,
             x: 0,
             y: 0,
         });
@@ -432,14 +435,19 @@ mod tests {
         let atlas = atlas.expect("non-empty atlas");
         assert_eq!(map, [Some(0)]);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].inner_size, [64.0, 64.0]);
+        let atlas_w = atlas.size[0] as f32;
+        let atlas_h = atlas.size[1] as f32;
+        assert_eq!(entries[0].uv_size[0] * atlas_w, 96.0);
+        assert_eq!(entries[0].uv_size[1] * atlas_h, 96.0);
+        assert_eq!(entries[0].uv_clamp_min, [4.0 / atlas_w, 4.0 / atlas_h]);
+        assert_eq!(entries[0].uv_clamp_max, [108.0 / atlas_w, 108.0 / atlas_h]);
         assert_eq!(atlas.mips.len(), MAX_MIP_LEVEL as usize);
 
-        // Tile starts at (0, 0), inner at (8, 8)..(72, 72).
+        // Tile starts at (0, 0) with size 112x112; inner at (8, 8)..(104, 104).
         let w = atlas.size[0] as usize;
-        for y in 0..80 {
-            for x in 0..80 {
-                let inside = (8..72).contains(&x) && (8..72).contains(&y);
+        for y in 0..112 {
+            for x in 0..112 {
+                let inside = (8..104).contains(&x) && (8..104).contains(&y);
                 assert_eq!(
                     atlas.alpha[y * w + x],
                     if inside { 255 } else { 0 },
@@ -447,17 +455,57 @@ mod tests {
                 );
             }
         }
-        // At mip 3 (8x down), border ring (0, y), (9, y), (x, 0), (x, 9) is 0.
+        // At mip 3 (8x down, 14x14 tile), border ring (0, y), (13, y), (x, 0), (x, 13) is 0.
         let (mip3, [mw, _]) = atlas.mip(3);
         let mw = mw as usize;
-        for i in 0..10 {
+        for i in 0..14 {
             assert_eq!(mip3[i], 0);
-            assert_eq!(mip3[9 * mw + i], 0);
+            assert_eq!(mip3[13 * mw + i], 0);
             assert_eq!(mip3[i * mw], 0);
-            assert_eq!(mip3[i * mw + 9], 0);
+            assert_eq!(mip3[i * mw + 13], 0);
         }
         assert_eq!(mip3[mw + 1], 255);
-        assert_eq!(mip3[8 * mw + 8], 255);
+        assert_eq!(mip3[12 * mw + 12], 255);
+    }
+
+    #[test]
+    fn narrow_glyph_preserves_unaligned_inner_size_and_zero_mip3_border() {
+        let narrow = GlyphOutline {
+            path: PagePath {
+                verbs: vec![
+                    PathVerb::MoveTo,
+                    PathVerb::LineTo,
+                    PathVerb::LineTo,
+                    PathVerb::LineTo,
+                    PathVerb::Close,
+                ],
+                points: vec![[0.0, 0.0], [0.1, 0.0], [0.1, 1.0], [0.0, 1.0]],
+            },
+            bounds: [0.0, 0.0, 0.1, 1.0],
+        };
+        let (atlas, entries, map) = build_glyph_atlas(&[narrow]);
+        let atlas = atlas.expect("non-empty atlas");
+        assert_eq!(map, [Some(0)]);
+        let atlas_w = atlas.size[0] as f32;
+        let atlas_h = atlas.size[1] as f32;
+        // 0.1 * 96 = 9.6 -> ceil = 10 (unaligned); tile_w = (10 + 16).next_multiple_of(8) = 32.
+        assert_eq!(entries[0].uv_size[0] * atlas_w, 10.0);
+        assert_eq!(entries[0].uv_size[1] * atlas_h, 96.0);
+        assert_eq!(entries[0].uv_clamp_min, [4.0 / atlas_w, 4.0 / atlas_h]);
+        assert_eq!(entries[0].uv_clamp_max, [28.0 / atlas_w, 108.0 / atlas_h]);
+
+        // At mip 3 (4x14 tile), columns 0 and 3 and rows 0 and 13 are completely transparent.
+        let (mip3, [mw, _]) = atlas.mip(3);
+        let mw = mw as usize;
+        for y in 0..14 {
+            assert_eq!(mip3[y * mw], 0, "left mip3 border y={y}");
+            assert_eq!(mip3[y * mw + 3], 0, "right mip3 border y={y}");
+        }
+        for x in 0..4 {
+            assert_eq!(mip3[x], 0, "top mip3 border x={x}");
+            assert_eq!(mip3[13 * mw + x], 0, "bottom mip3 border x={x}");
+        }
+        assert_eq!(mip3[mw + 1], 255);
     }
 
     #[test]

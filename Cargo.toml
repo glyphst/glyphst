@@ -99,6 +99,14 @@ zeroize = "1.9"
 [profile.dev.package.sha2]
 opt-level = 3
 
+# Build bundled MuPDF with `build=release` (-O2 -DNDEBUG) in dev/test too:
+# MuPDF 1.27.2 asserts `z != 0` in `do_extract_within_actualtext`
+# (`source/fitz/stext-device.c:1299`) when `/ActualText` is a strict prefix
+# of a span's ToUnicode expansion (emitted by Typst 0.15.1 CJK PDFs), and
+# unoptimized MuPDF is slow during interactive `cargo run`.
+[profile.dev.package.mupdf-sys]
+opt-level = 2
+
 # Quick to build for local runs: parallel codegen, no cross-crate LTO, and
 # only line tables for backtraces.
 [profile.release]

@@ -372,10 +372,14 @@ impl PreparedPage {
             })
             .collect();
         let (glyph_atlas, glyph_entries, atlas_map) = build_glyph_atlas(&page.glyphs);
+        let atlas_size = glyph_atlas.as_ref().map_or([0.0; 2], |atlas| {
+            [atlas.size[0] as f32, atlas.size[1] as f32]
+        });
         let glyph_table = GlyphTable {
             outlines: &page.glyphs,
             entries: &glyph_entries,
             atlas_map: &atlas_map,
+            atlas_size,
         };
         // Levels are independent; build them in parallel, finest first.
         let built: Vec<PreparedLevel> = std::thread::scope(|scope| {
@@ -454,6 +458,7 @@ impl PreparedPage {
             outlines: &chunk.glyphs,
             entries: &[],
             atlas_map: &[],
+            atlas_size: [0.0; 2],
         };
         let mut level = PreparedLevel::new(
             vectors,
@@ -495,11 +500,15 @@ struct GlyphTable<'a> {
     outlines: &'a [GlyphOutline],
     entries: &'a [GlyphEntry],
     atlas_map: &'a [Option<u32>],
+    atlas_size: [f32; 2],
 }
 
 /// Largest level `max_scale` allowed to use the raster glyph atlas; finer
 /// levels render glyphs analytically as coverage fills.
 const GLYPH_ATLAS_MAX_SCALE: f32 = 4.0;
+/// Largest screen-pixel-to-atlas-texel ratio allowed to sample the glyph atlas
+/// (at least 2× atlas texels per screen pixel in both axes, matching HEPR).
+const GLYPH_ATLAS_MAX_SCALE_RATIO: f32 = 0.5;
 
 impl PreparedLevel {
     fn new<'a>(
@@ -639,11 +648,13 @@ impl PreparedLevel {
                         let p1 = [a * max_x + e, d * max_y + f];
                         let span_x = (p1[0] - p0[0]).abs();
                         let span_y = (p1[1] - p0[1]).abs();
-                        let inner = glyphs.entries[entry_index as usize].inner_size;
+                        let entry = glyphs.entries[entry_index as usize];
+                        let inner_w = entry.uv_size[0] * glyphs.atlas_size[0];
+                        let inner_h = entry.uv_size[1] * glyphs.atlas_size[1];
                         if span_x > 1e-6
                             && span_y > 1e-6
-                            && span_x * max_scale <= inner[0]
-                            && span_y * max_scale <= inner[1]
+                            && span_x * max_scale <= inner_w * GLYPH_ATLAS_MAX_SCALE_RATIO
+                            && span_y * max_scale <= inner_h * GLYPH_ATLAS_MAX_SCALE_RATIO
                         {
                             let start = level.segments.len() as u32;
                             level.segments.push(StrokeSegment::glyph(
@@ -2503,6 +2514,14 @@ mod tests {
                     },
                     clip: None,
                 },
+                VectorDraw {
+                    item: VectorItem::Glyph {
+                        glyph: 0,
+                        transform: [14.0, 0.0, 0.0, -14.0, 100.0, 40.0],
+                        color: [0, 0, 0, 255],
+                    },
+                    clip: None,
+                },
             ],
             ..VectorPage::default()
         };
@@ -2510,11 +2529,13 @@ mod tests {
         assert!(prepared.glyph_atlas.is_some());
         let max_scales: Vec<f32> = prepared.levels.iter().map(|l| l.max_scale).collect();
         let coarse = &prepared.levels[PreparedPage::level_for_scale(&max_scales, 2.0)];
-        assert_eq!(coarse.segments.len(), 2);
+        assert_eq!(coarse.segments.len(), 3);
         assert_ne!(coarse.segments[0].flags & SEGMENT_GLYPH, 0);
         assert_eq!(coarse.segments[0].p0, [20.0, 40.0]);
         assert_eq!(coarse.segments[0].p1, [25.0, 30.0]);
         assert_ne!(coarse.segments[1].flags & SEGMENT_FILL, 0);
+        // 14 * 4 = 56 > 96 * 0.5 = 48: falls back to analytic coverage fill.
+        assert_ne!(coarse.segments[2].flags & SEGMENT_FILL, 0);
         let exact = prepared.exact();
         assert!(exact.segments.iter().all(|s| s.flags & SEGMENT_GLYPH == 0));
     }

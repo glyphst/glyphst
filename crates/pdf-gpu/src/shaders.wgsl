@@ -111,8 +111,8 @@ struct Edge {
 struct GlyphEntry {
     uv_min: vec2<f32>,
     uv_size: vec2<f32>,
-    pad_uv: vec2<f32>,
-    inner_size: vec2<f32>,
+    uv_clamp_min: vec2<f32>,
+    uv_clamp_max: vec2<f32>,
 }
 
 struct ClipNode {
@@ -436,7 +436,6 @@ const BUTT_START: u32 = 1u;
 const BUTT_END: u32 = 2u;
 const FILL: u32 = 4u;
 const GLYPH: u32 = 8u;
-const GLYPH_MAX_MIP_LEVEL: f32 = 3.0;
 const HALF_PI: f32 = 1.5707963267948966;
 // Half-diagonal of a unit 1x1 pixel square (sqrt(2) / 2).
 const PIXEL_RADIUS: f32 = 0.70710678;
@@ -444,11 +443,12 @@ const PIXEL_RADIUS: f32 = 0.70710678;
 struct VectorOut {
     @builtin(position) position: vec4<f32>,
     // Strokes: distance along and signed distance across the segment, in
-    // pixels. Fills: the page point.
+    // pixels. Fills: the page point. Glyphs: normalized tile coordinates.
     @location(0) local: vec2<f32>,
     // Strokes: the segment's length and half width in pixels. Fills: a
     // pixel's size in page units (the camera only scales and turns by
-    // quarter turns, so pixels are page-aligned squares).
+    // quarter turns, so pixels are page-aligned squares). Glyphs: atlas UV
+    // step per device pixel.
     @location(1) @interpolate(flat) length_half_width: vec2<f32>,
     @location(2) @interpolate(flat) flags: u32,
     @location(3) color: vec4<f32>,
@@ -489,19 +489,18 @@ fn glyph_vertex(
 ) -> VectorOut {
     let span = p1 - p0;
     let abs_span = abs(span);
-    let margin = 0.55 / camera.scale;
+    // Match `fill_vertex` so outer pixels' ±0.33 px diagonal taps stay covered.
+    let margin = 0.75 / camera.scale;
     let pad_t = vec2<f32>(margin) / abs_span;
     let tx = select(-pad_t.x, 1.0 + pad_t.x, (vertex & 1u) == 1u);
     let ty = select(-pad_t.y, 1.0 + pad_t.y, (vertex & 2u) == 2u);
     let page = p0 + vec2<f32>(tx, ty) * span;
     let entry = glyph_entries[entry_index];
-    let screen_size = abs_span * camera.scale;
-    let ratio = max(entry.inner_size.x / screen_size.x, entry.inner_size.y / screen_size.y);
-    let lod = clamp(log2(max(ratio, 1e-6)), 0.0, GLYPH_MAX_MIP_LEVEL);
+    let duv = entry.uv_size / (abs_span * camera.scale);
     var out: VectorOut;
     out.position = to_clip(to_pixels(page));
     out.local = vec2<f32>(tx, ty);
-    out.length_half_width = vec2<f32>(lod, 0.0);
+    out.length_half_width = duv;
     out.flags = flags;
     out.color = premultiply(color);
     out.path = entry_index;
@@ -838,11 +837,28 @@ fn stroke_color(in: VectorOut) -> vec4<f32> {
     return in.color * coverage;
 }
 
-fn glyph_color(entry_index: u32, local: vec2<f32>, lod: f32, color: vec4<f32>) -> vec4<f32> {
+fn glyph_color(entry_index: u32, local: vec2<f32>, duv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
     let entry = glyph_entries[entry_index];
-    let raw_uv = entry.uv_min + local * entry.uv_size;
-    let uv = clamp(raw_uv, entry.uv_min - entry.pad_uv, entry.uv_min + entry.uv_size + entry.pad_uv);
-    let coverage = textureSampleLevel(glyph_atlas, glyph_sampler, uv, lod).r;
+    let uv = entry.uv_min + local * entry.uv_size;
+    let uv_min = entry.uv_clamp_min;
+    let uv_max = entry.uv_clamp_max;
+    let atlas_size = vec2<f32>(textureDimensions(glyph_atlas, 0));
+    let dtex = duv * atlas_size;
+    let bias = 0.4204482; // exp2(-1.25)
+    let mip_cap = min(1.0, 8.0 / max(max(dtex.x, dtex.y) * bias, 1e-6));
+    let grad_scale = bias * mip_cap;
+    let grad_x = vec2<f32>(duv.x * grad_scale, 0.0);
+    let grad_y = vec2<f32>(0.0, duv.y * grad_scale);
+    let tap_x = vec2<f32>(duv.x * 0.33, 0.0);
+    let tap_y = vec2<f32>(0.0, duv.y * 0.33);
+    let coverage = (1.0 / 3.0)
+        * textureSampleGrad(glyph_atlas, glyph_sampler, clamp(uv, uv_min, uv_max), grad_x, grad_y).r
+        + (1.0 / 6.0) * (
+            textureSampleGrad(glyph_atlas, glyph_sampler, clamp(uv - tap_x - tap_y, uv_min, uv_max), grad_x, grad_y).r
+            + textureSampleGrad(glyph_atlas, glyph_sampler, clamp(uv - tap_x + tap_y, uv_min, uv_max), grad_x, grad_y).r
+            + textureSampleGrad(glyph_atlas, glyph_sampler, clamp(uv + tap_x - tap_y, uv_min, uv_max), grad_x, grad_y).r
+            + textureSampleGrad(glyph_atlas, glyph_sampler, clamp(uv + tap_x + tap_y, uv_min, uv_max), grad_x, grad_y).r
+        );
     return color * coverage;
 }
 
@@ -860,7 +876,7 @@ fn fs_vector(in: VectorOut) -> @location(0) vec4<f32> {
     if (in.flags & FILL) != 0u {
         color = fill_color(in.path, in.local, in.length_half_width);
     } else if (in.flags & GLYPH) != 0u {
-        color = glyph_color(in.path, in.local, in.length_half_width.x, in.color);
+        color = glyph_color(in.path, in.local, in.length_half_width, in.color);
     } else {
         color = stroke_color(in);
     }
