@@ -679,7 +679,13 @@ impl Capture {
         for clip in &self.clips {
             bounds = intersect(bounds, clip.bounds);
         }
-        if let Some(paint) = paint_bounds.filter(|rect| rect.is_valid()) {
+        // Inside a tiling pattern (`begin_tile`..`end_tile`), each inner
+        // operation covers only the single template tile, not the repeated
+        // region; enclosing pre-tile clips bound the raster layer (matching
+        // MuPDF's `list-device.c`).
+        if self.tiles == 0
+            && let Some(paint) = paint_bounds.filter(|rect| rect.is_valid())
+        {
             bounds = intersect(bounds, [paint.x0, paint.y0, paint.x1, paint.y1]);
         }
         if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
@@ -741,13 +747,16 @@ impl Capture {
     }
 
     fn push_clip(&mut self, rect: Option<PageRect>, bounds: Rect, forced: Option<RasterReason>) {
-        let bounds = if bounds.is_valid() {
+        // Clips inside a tiling pattern apply to the single template tile, not
+        // to the repeated page region.
+        let inside_tile = self.tiles > 0;
+        let bounds = if !inside_tile && bounds.is_valid() {
             [bounds.x0, bounds.y0, bounds.x1, bounds.y1]
         } else {
             self.bounds
         };
         self.clips.push(ClipEntry {
-            rect,
+            rect: rect.filter(|_| !inside_tile),
             bounds,
             forced,
             stencil: false,
@@ -1438,9 +1447,17 @@ mod tests {
     use crate::{DocumentRenderSession, DocumentSnapshot};
 
     fn capture(content: &str, resources: &str) -> (VectorPage, crate::RetainedDisplayList) {
+        capture_with(content, resources, &[])
+    }
+
+    fn capture_with(
+        content: &str,
+        resources: &str,
+        extra: &[&str],
+    ) -> (VectorPage, crate::RetainedDisplayList) {
         let snapshot = Arc::new(DocumentSnapshot::from_pdf_bytes(
             "vector.pdf",
-            crate::test_pdf::single_page_pdf(content, resources, ""),
+            crate::test_pdf::pdf_with(content, resources, "", extra),
         ));
         let session = DocumentRenderSession::open(snapshot, DocumentLayout::Fixed).unwrap();
         let list = session
@@ -1704,5 +1721,121 @@ mod tests {
                 assert_eq!(&rgba.0[pixel * 4..pixel * 4 + 4], &[255, 0, 0, 255]);
             }
         }
+    }
+
+    fn pattern_object(bbox: &str, matrix: &str, x_step: f32, y_step: f32, stream: &str) -> String {
+        format!(
+            "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [{bbox}] /Matrix [{matrix}] /XStep {x_step} /YStep {y_step} \
+             /Resources << >> /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len() + 1
+        )
+    }
+
+    fn assert_rect_approx(actual: PageRect, expected: PageRect) {
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!(
+                (a - e).abs() < 1e-2,
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    fn layer_pixel(image: &LayerImage, x: u32, y: u32) -> [u8; 4] {
+        let offset = (y as usize * image.size[0] as usize + x as usize) * 4;
+        image.rgba[offset..offset + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn tiling_pattern_raster_layer_covers_full_filled_shape() {
+        // P0 starts at bar 1's origin; P1 stays at the page origin (0, 0),
+        // completely outside bar 2 so its single template tile never overlaps it.
+        let p0 = pattern_object(
+            "0 0 4 4",
+            "1 0 0 1 10 60",
+            4.0,
+            4.0,
+            "0.2 0.4 0.8 rg 0 0 4 4 re f 1 0 0 RG 0.8 w 0 0 m 4 4 l S",
+        );
+        let p1 = pattern_object("0 0 4 4", "1 0 0 1 0 0", 4.0, 4.0, "0 1 0 rg 0 0 4 4 re f");
+        let content = "q /Pattern cs /P0 scn 10 60 180 20 re f Q \
+                       0 g 0 0 2 2 re f \
+                       q /Pattern cs /P1 scn 100 10 90 20 re f Q";
+        let resources = "<< /Pattern << /P0 5 0 R /P1 6 0 R >> >>";
+        let (page, list) = capture_with(content, resources, &[&p0, &p1]);
+        assert!(
+            page.stats
+                .raster_ops
+                .iter()
+                .any(|(reason, count)| *reason == RasterReason::Pattern && *count > 0),
+            "expected Pattern raster ops, got {:?}",
+            page.stats.raster_ops
+        );
+        let rasters: Vec<_> = page
+            .draws
+            .iter()
+            .filter_map(|draw| match &draw.item {
+                VectorItem::Raster { ops, bounds } => Some((ops.clone(), *bounds)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rasters.len(), 2, "got {:?}", kinds(&page));
+
+        assert_rect_approx(rasters[0].1, [10.0, 20.0, 190.0, 40.0]);
+        let bar1 = rasterize_layer(&list, rasters[0].0.clone(), rasters[0].1, 2.0, 1024)
+            .unwrap()
+            .expect("bar 1 rasterized");
+        assert_eq!(layer_pixel(&bar1, 4, 20)[3], 255, "bar 1 left end");
+        assert_eq!(layer_pixel(&bar1, 354, 20)[3], 255, "bar 1 right end");
+        // Both the blue background and red stripe should repeat near the far right.
+        let bar1 = &bar1;
+        let far_right: Vec<_> = (320..356)
+            .flat_map(|x| (4..36).map(move |y| layer_pixel(bar1, x, y)))
+            .collect();
+        assert!(far_right.iter().any(|p| p[2] > 150 && p[0] < 100));
+        assert!(far_right.iter().any(|p| p[0] > 150 && p[2] < 100));
+
+        assert_rect_approx(rasters[1].1, [100.0, 70.0, 190.0, 90.0]);
+        let bar2 = rasterize_layer(&list, rasters[1].0.clone(), rasters[1].1, 2.0, 1024)
+            .unwrap()
+            .expect("bar 2 rasterized");
+        assert_eq!(layer_pixel(&bar2, 4, 20), [0, 255, 0, 255]);
+        assert_eq!(layer_pixel(&bar2, 174, 20), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn tiling_pattern_inner_clip_does_not_truncate_layer_bounds() {
+        let pattern = pattern_object(
+            "0 0 8 8",
+            "1 0 0 1 10 20",
+            8.0,
+            8.0,
+            "q 0 0 4 4 re W n 1 0 0 rg 0 0 8 8 re f Q",
+        );
+        let (page, list) = capture_with(
+            "q /Pattern cs /P0 scn 10 20 176 16 re f Q",
+            "<< /Pattern << /P0 5 0 R >> >>",
+            &[&pattern],
+        );
+        let rasters: Vec<_> = page
+            .draws
+            .iter()
+            .filter_map(|draw| match &draw.item {
+                VectorItem::Raster { ops, bounds } => Some((ops.clone(), *bounds)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rasters.len(), 1, "got {:?}", kinds(&page));
+        assert_rect_approx(rasters[0].1, [10.0, 64.0, 186.0, 80.0]);
+
+        let image = rasterize_layer(&list, rasters[0].0.clone(), rasters[0].1, 2.0, 1024)
+            .unwrap()
+            .expect("clipped pattern rasterized");
+        // Tile 0 (x = 10..18) and tile 21 (x = 178..186): only the left half of
+        // the bottom 4 pt (local y = 12..16 -> pixel y = 24..32) is unclipped.
+        assert_eq!(layer_pixel(&image, 4, 28), [255, 0, 0, 255]);
+        assert_eq!(layer_pixel(&image, 12, 28)[3], 0);
+        assert_eq!(layer_pixel(&image, 340, 28), [255, 0, 0, 255]);
+        assert_eq!(layer_pixel(&image, 348, 28)[3], 0);
     }
 }
